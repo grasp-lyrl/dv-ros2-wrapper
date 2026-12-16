@@ -119,3 +119,61 @@ These cases include the AEDAT4 reader, packet conversion and ROS delivery.
 Check the measured event rate before interpreting CPU. A slow replay can use
 little CPU while falling behind. The codec test separately measures hot-buffer
 costs using the thread CPU clock and seven timed trials per packet size.
+
+## dv-processing camera readout
+
+Build the [local checkout](../../README.md#building-with-the-local-dv-processing-checkout)
+and install Google Benchmark (`libbenchmark-dev`). Run the following from
+the workspace root. The two tests and the benchmark use generated data
+and can run without a camera.
+
+```bash
+out=$(mktemp -d)
+cmake -S src/dv-processing -B "$out/dv" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" -DGIT_SUBMODULE=OFF \
+    -DDVP_USE_SYSTEM_AEVEON=ON -DDVP_ENABLE_UTILITIES=OFF \
+    -DDVP_ENABLE_TESTS=ON -DDVP_ENABLE_BENCHMARKS=ON
+cmake --build "$out/dv" -j2 --target test-camera-buffers test-s5k231y-parser benchmark-camera-readout
+ctest --test-dir "$out/dv" --output-on-failure -R '^(camera-buffers|s5k231y-parser)$'
+"$out/dv/benchmarks/parsers/benchmark-camera-readout" --benchmark_repetitions=3
+```
+
+For a stock 2.1.1 comparison on Ubuntu, compile the same benchmark in a
+fresh shell using the packaged headers. Keep the compiler, optimization
+flags and CPU affinity the same between runs.
+
+```bash
+g++-13 -std=c++23 -O2 -DNDEBUG $(pkg-config --cflags eigen3 opencv4 libusb-1.0) \
+    src/dv-processing/benchmarks/parsers/camera-readout.cpp \
+    -lbenchmark -lfmt -lopencv_core -pthread -lusb-1.0 -o "$out/stock"
+"$out/stock" --benchmark_repetitions=3
+```
+
+`cameraQueue` includes input allocation, enqueue, dequeue, EventStore
+construction and cleanup. The `decodeMicro` arguments are columns per
+frame, group messages per column and trailing zero words per frame.
+Each trial decodes 80 frames and checks the event count of the 79
+completed frames. The last frame remains pending until the next starts.
+
+For live comparisons use the [intra-process probe](#live-tests) from
+each build in separate shells, alternating which runs first. Keep
+`--periods 1000 --modes intra --mipi-timeout-us 250` fixed. Compare
+event rates as well as CPU, since scene activity changes the parser workload.
+
+### Checking USB transfer memory
+
+On Linux with GCC or Clang, connect a 640 × 480 DVXplorer Micro and stop
+other camera drivers. The following integration test opens the device
+twice, changes the size and number of USB reads, and forces allocation
+failure on the second open to exercise the heap fallback. It returns
+early if there is no DVXplorerM or the first device uses the HD sensor.
+
+```bash
+cmake --build "$out/dv" --target test-usb-transfer-memory
+ctest --test-dir "$out/dv" --output-on-failure -R '^usb-transfer-memory$'
+```
+
+For live results, add `--usb-urbnum /sys/bus/usb/devices/2-3/urbnum`
+to the intra-process command, substituting the port reported by `lsusb -t`.
+The counter includes both event and IMU requests. See the
+[USB transfer comparison](REPORT.md#usb-transfer-optimization).

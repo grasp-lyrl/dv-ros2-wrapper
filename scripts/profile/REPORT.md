@@ -1,7 +1,9 @@
 # DVXplorer Micro profile on Jetson Orin NX
 
 The original 49 trials below used the 2,000 µs sensor timeout. For the
-new 250 µs driver default, see the [MIPI comparison](#mipi-timeout-follow-up).
+250 µs driver default, see the [MIPI comparison](#mipi-timeout-follow-up),
+[parser measurements](#dv-processing-camera-readout) and
+[USB transfer optimization](#usb-transfer-optimization).
 
 **Keep the capture component and live consumers together.** Then
 try a 2 ms packet interval for mixed live use, and use MCAP chunk compression
@@ -214,3 +216,168 @@ were zero or negative. The interval standard deviation was 461 µs, with
 a median of 1,005 µs and a p95 of 2,042 µs. Eight intervals repeated during
 the initial 1.5 s warmup. The composed process used 11.2% of one core at
 about 76,300 events/s and 3,951 USB requests/s.
+
+## dv-processing camera readout
+
+The local 2.1.1 checkout moves packets out of the camera queues, avoids
+formatting disabled USB debug messages and changes the 640 × 480 S5K231Y
+parser. It skips blocks of zero MIPI padding and visits only populated
+64-bit words in each column, keeping OFF events before ON events and
+ascending rows within each polarity. The 960 × 720 parser is unchanged.
+
+### Isolated tests
+
+A two-second capture contained 51,519,488 bytes of USB data, of which
+95.4% of the words were padding. Replaying the same bytes with a 1 ms
+packet interval took 22.60 ms of CPU with stock headers and 12.62 ms
+locally, a 44% reduction. Values are medians of four runs of five passes
+on one Orin NX core. The comparison checked all 377,838 emitted events
+in 1,999 packets using both normal and flipped axes. Packet boundaries,
+order, coordinates, polarity and timestamps relative to the parser's
+initial clock offset matched, even with different USB chunk boundaries.
+The final uncommitted frame was excluded on both sides.
+
+The [standalone benchmarks](README.md#dv-processing-camera-readout) below
+used GCC 13, `-O2 -DNDEBUG` and medians of six measurements per variant on
+one core. Queue times cover one packet. Decoder times cover 80 synthetic
+frames, with 79 completed. The densest case shows a small decoder slowdown.
+These tests time individual stages, so their relative improvements cannot
+be added together.
+
+| Operation | Stock 2.1.1 | Local | CPU time change |
+|---|---:|---:|---:|
+| Queue, 100 events | 0.398 µs | 0.276 µs | −31% |
+| Queue, 1,000 events | 1.396 µs | 0.742 µs | −47% |
+| Queue, 10,000 events | 23.15 µs | 8.99 µs | −61% |
+| Decode, 140 events/frame with padding | 0.631 ms | 0.282 ms | −55% |
+| Decode, 140 events/frame without padding | 0.288 ms | 0.193 ms | −33% |
+| Decode, 9,600 events/frame | 3.951 ms | 3.930 ms | −0.5% |
+| Decode, 32,000 events/frame | 11.43 ms | 11.74 ms | +2.7% |
+
+### USB and parser timing
+
+In a separate direct-camera probe, temporary timers measured elapsed time
+inside callbacks, including any preemption. Four 4 s trials per variant at
+250 µs gave the following mean durations. Timers were nested. The parser
+includes queue insertion and the data callback includes parsing and USB
+resubmission. Resubmission figures cover both endpoints.
+
+| Operation | Stock 2.1.1 | Local |
+|---|---:|---:|
+| Entire USB data callback | 9.86 µs | 8.09 µs |
+| Parser | 3.92 µs | 2.28 µs |
+| Entire IMU endpoint callback | 6.08 µs | 5.72 µs |
+| IMU decode and injection | 0.22 µs | 0.22 µs |
+| USB resubmission | 5.43 µs | 5.57 µs |
+
+USB resubmission is now the largest measured part of the data callback.
+The camera delivered about 189,500 and 181,500 events/s respectively, so
+the identical-input replay is the cleaner parser comparison. Profiling
+timers were confined to temporary header copies.
+
+### ROS 2 live comparison
+
+The [eight trials](readout_orin.csv) used uninstrumented ROS 2 Jazzy
+components on the same Jetson Orin NX with the same DVXplorer Micro.
+Each trial had a 1.5 s warmup and 6 s measurement. We alternated the
+order of stock and local builds across four pairs. The probe consumed
+both streams in process. The device confirmed 250 µs MIPI timeout,
+the packet interval was 1 ms, both IMU rates were set to 800 Hz and
+timestamp estimation was disabled. The table shows means per build.
+
+| Metric | Stock 2.1.1 | Local |
+|---|---:|---:|
+| Driver and subscriber CPU, one core | 12.00% | 10.96% |
+| Camera thread CPU, included above | 5.78% | 5.17% |
+| Events/s | 178,300 | 179,612 |
+| Event packets/s | 1,000 | 1,000 |
+| USB requests/s | 3,951 | 3,951 |
+| IMU samples/s | 807.2 | 807.1 |
+| IMU interval standard deviation | 463 µs | 462 µs |
+| Repeated or backward IMU intervals | 0 / 19,369 | 0 / 19,366 |
+
+The composed process used 1.04 percentage points less of one core, an
+8.6% relative reduction in this scene. The camera thread accounted for
+0.61 percentage points of the difference. The live scene and scheduling
+varied between trials. All four pairs favored the local build. No backward
+event packet boundaries were observed.
+
+The patch preserves the Micro's existing timestamp source. In both builds
+the last event in a packet was typically about 2.2 ms ahead of the host
+callback clock and the IMU sample about 1.8 ms ahead. These apparent ages
+include device-to-host clock offset and delivery time. They cannot establish
+absolute sensor synchronization or justify a fixed IMU correction.
+
+## USB transfer optimization
+
+On Linux the 640 × 480 DVXplorer Micro now requests 12 KiB per bulk
+transfer before acquisition starts. Other sensor models retain their
+previous settings. This size matches the observed burst pattern on the
+Orin NX at a 250 µs MIPI timeout. With 8 KiB reads, successive callbacks
+often arrived about 480 µs apart and then two callbacks arrived nearly
+together. At 12 KiB the camera typically delivered one callback every
+480 µs. Increasing to 16 or 24 KiB produced some zero IMU intervals
+during the exploratory sweep, so those sizes were excluded.
+
+The driver keeps 32 event transfers and eight interrupt transfers in
+flight. It requests one [libusb DMA allocation](https://libusb.sourceforge.io/api-1.0/group__libusb__asyncio.html)
+per endpoint and gives each transfer a separate region. If a mapping fails,
+that endpoint uses heap buffers. The default event buffer capacity grows
+from 256 to 384 KiB. The interrupt allocation requests 2 KiB. A live
+Linux test exercises resizing, normal release and forced heap fallback.
+Separate checks forced each mapping to fail independently and rejected
+all initial bulk submissions. All successful mappings were released.
+
+### Direct-camera comparison
+
+Both variants include the earlier packet and parser optimizations. The
+[direct trials](usb_direct_orin.csv) used temporary timers in a C++ probe,
+four 4 s measurements per variant after 1.1 s of warmup. The scene was
+more active than in the previous profile. Compare within this experiment.
+Each event was checked for nondecreasing time and in-range coordinates.
+No invalid events, repeated IMU times or backward IMU times were observed.
+
+| Mean per trial | 8 KiB heap | 12 KiB DMA |
+|---|---:|---:|
+| Events/s | 1,840,821 | 1,874,715 |
+| Event USB completions/s | 3,144 | 2,096 |
+| Event endpoint MB/s including padding | 25.8 | 25.8 |
+| Event transfer resubmission | 4.89 µs | 3.99 µs |
+| Interrupt transfer resubmission | 5.06 µs | 3.95 µs |
+| Total time in both resubmission calls per second | 19.46 ms | 11.55 ms |
+| Total time in parser per second | 33.83 ms | 36.63 ms |
+| USB thread CPU, one core | 7.52% | 6.23% |
+| Entire direct probe CPU, one core | 8.28% | 7.01% |
+
+Elapsed time inside resubmission fell 41% per second across both endpoints.
+The parser spent slightly more time reading these buffers. The direct
+probe used 15% less CPU overall. Callback durations include preemption,
+while the CPU percentages use the process and thread CPU clocks.
+The direct probe included instrumentation unavailable in the ROS builds.
+
+### ROS 2 comparison with the new USB buffers
+
+The [eight live trials](usb_ros_orin.csv) compared the previous local build
+with the new USB buffers. Both included the queue and decoder changes.
+The same Jetson Orin NX and DVXplorer Micro ran ROS 2 Jazzy with an
+in-process subscriber, a 250 µs MIPI timeout and a 1 ms packet interval.
+Each build ran four times for 6 s after a 1.5 s warmup. The order was
+reversed across pairs. Timestamp estimation remained disabled.
+
+| Metric | 8 KiB heap | 12 KiB DMA |
+|---|---:|---:|
+| Composed process CPU, one core | 14.44% | 13.13% |
+| Camera thread CPU, included above | 7.43% | 6.00% |
+| USB requests/s across both endpoints | 3,951 | 2,903 |
+| Events/s | 1,822,625 | 1,813,009 |
+| Event packets/s | 1,000 | 1,000 |
+| IMU samples/s | 807.0 | 807.1 |
+| IMU interval standard deviation | 460 µs | 464 µs |
+| Repeated or backward IMU intervals | 0 / 19,365 | 0 / 19,366 |
+
+The composed process used 9.1% less CPU, and the camera thread used
+19.2% less. All four pairs favored the new build. USB request count
+fell 26.5%. The live scene varied by about 0.5% in mean event rate.
+There were no backward event packet boundaries. Monotonic timestamps
+alone cannot demonstrate lossless capture or physical IMU alignment.
+The IMU still uses the last event parser timestamp.

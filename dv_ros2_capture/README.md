@@ -123,6 +123,13 @@ It does not recover the exact acquisition time of a sample.
 The first IMU samples can still share timestamps while the camera starts.
 See the [measured CPU and timestamp tradeoff](../scripts/profile/REPORT.md#mipi-timeout-follow-up).
 
+On Linux, the [local dv-processing build](../README.md#building-with-the-local-dv-processing-checkout)
+uses 12 KiB USB reads for the 640 × 480 Micro. It requests a DMA buffer
+for each endpoint and falls back to ordinary memory when needed. The
+device timeout and ROS packet interval are unchanged. Larger USB reads
+can delay updates to the timestamp used for IMU samples. See the
+[USB measurements](../scripts/profile/REPORT.md#usb-transfer-optimization).
+
 The MIPI timeout is independent of the `timeIncrement` packet interval
 (1,000 µs) and the IMU output rates (800 Hz). It takes a positive integer
 in microseconds and requires a restart to change. AEDAT4 playback and other

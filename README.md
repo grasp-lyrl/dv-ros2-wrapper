@@ -33,6 +33,32 @@ colcon build --symlink-install --parallel-workers 4 \
                           -DCUDAToolkit_ROOT=/usr/local/cuda-12.8
 ```
 
+## Building with the local dv-processing checkout
+
+This workspace has a sibling `src/dv-processing` checkout based on 2.1.1.
+Keep the 2.1.1 package installed for its Aeveon support libraries. The local
+checkout's `colcon.pkg` uses those libraries so the two private Glarus
+submodules are unnecessary. The wrapper also builds with the packaged library
+alone if the sibling checkout is absent.
+
+In a sourced ROS 2 environment, run the following from the workspace root.
+Use a clean CMake cache when switching between the packaged and local headers.
+
+```bash
+git -C src/dv-processing submodule update --init cmake/modules tests/external/cli11 tests/external/boost-ut
+colcon build --packages-up-to dv_ros2_capture --cmake-clean-cache \
+    --cmake-args -DCMAKE_BUILD_TYPE=Release
+grep '^dv-processing_DIR:' build/dv_ros2_capture/CMakeCache.txt
+```
+
+The path should point into this workspace's `install/dv-processing` directory
+with the default isolated install. The camera code is header-only. Rebuild
+the capture component after changing the library. For a stock comparison,
+start in a fresh ROS shell and add `--packages-ignore dv-processing` before
+`--cmake-args`. Use a separate build and install directory for each variant.
+See the [readout measurements](scripts/profile/REPORT.md#dv-processing-camera-readout)
+and [benchmark instructions](scripts/profile/README.md#dv-processing-camera-readout).
+
 ## Verifying the build
 
 After the build, source your environment, connect your iniVation camera, and validate by running the capture driver:
