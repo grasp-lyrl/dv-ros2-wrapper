@@ -73,3 +73,51 @@ int main(int argc, char **argv) {
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
 }
+
+TEST(DvRosMessagingTests, PackedRoundTrip) {
+	dv::EventStore events;
+	constexpr int64_t start = 1'700'000'000'999'999;
+	for (const auto delta : {0, 0, 1, 2048, 4096, 10000000}) {
+		events.emplace_back(start + delta, 1023, delta % 1024, delta != 0);
+	}
+	size_t index = 0, packets = 0;
+	auto check = [&](const dv_ros2_msgs::PackedEventsMessage &msg) {
+		++packets;
+		EXPECT_EQ(msg.words.front() >> 21, 0u);
+		for (const auto &event : dv_ros2_msgs::toEventStore(msg)) {
+			const auto &original = events.at(index++);
+			EXPECT_EQ(event.timestamp(), original.timestamp());
+			EXPECT_EQ(event.x(), original.x());
+			EXPECT_EQ(event.y(), original.y());
+			EXPECT_EQ(event.polarity(), original.polarity());
+		}
+	};
+	dv_ros2_msgs::packEvents({}, {640, 480}, check);
+	dv_ros2_msgs::packEvents(events, {1024, 1024}, check);
+	EXPECT_EQ(packets, 3u);
+	EXPECT_EQ(index, events.size());
+	EXPECT_THROW(dv_ros2_msgs::packEvents(events, cv::Size(1025, 1024), check), std::invalid_argument);
+	EXPECT_THROW(dv_ros2_msgs::packEvents(events, cv::Size(640, 480), check), std::invalid_argument);
+}
+
+TEST(DvRosMessagingTests, ImuTimeOffsetAndRepeatedStamps) {
+	dv::IMU sample{};
+	sample.timestamp = 10;
+	for (const auto offset : {-50, 0, 20}) {
+		const auto msg = dv_ros2_msgs::toRosImuMessage(sample, offset);
+		EXPECT_LT(msg.header.stamp.nanosec, 1000000000u);
+		EXPECT_EQ(dv_ros2_msgs::toDvTime(msg.header.stamp), 10 - offset);
+	}
+	std::vector<int64_t> times;
+	auto append = [&](const auto &imu) { times.push_back(imu.timestamp); };
+	std::vector<dv::IMU> run(3, sample);
+	dv_ros2_msgs::emitImuRun(run, 4010, append);
+	EXPECT_TRUE(run.empty());
+	EXPECT_EQ(times, (std::vector<int64_t>{10, 1343, 2676}));
+	for (const auto next : {0, 10, 11, 30000}) {
+		times.clear();
+		run.assign(3, sample);
+		dv_ros2_msgs::emitImuRun(run, next, append);
+		EXPECT_EQ(times, (std::vector<int64_t>{10, 10, 10}));
+	}
+}

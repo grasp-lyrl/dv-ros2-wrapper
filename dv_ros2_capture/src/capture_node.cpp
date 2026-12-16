@@ -74,6 +74,12 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 	auto loadParams = dv_ros2_node::ParametersLoader(*this);
 	loadParams.printConfiguration();
 	mParams = loadParams.getParams();
+	if (mParams.timeIncrement <= 0) {
+		throw std::invalid_argument("timeIncrement must be positive");
+	}
+	rcl_interfaces::msg::ParameterDescriptor descriptor;
+	descriptor.read_only = true;
+	mEstimateImu = declare_parameter<bool>("estimateRepeatedImuTimes", false, descriptor);
 
 	mSpinThread = true;
 	if (mParams.aedat4FilePath.empty()) {
@@ -105,20 +111,22 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 	}
 
 	if (mParams.imu) {
+		if (mEstimateImu && !dynamic_cast<dv::io::camera::DVXplorerM *>(mReader.get())) {
+			throw std::invalid_argument("estimateRepeatedImuTimes requires a live DVXplorer Micro");
+		}
 		mImuPublisher = this->create_publisher<ImuMessage>("imu", 1000);
 	}
 
 	if (mParams.events) {
-		mEventArrayPublisher = this->create_publisher<EventArrayMessage>("events", 1000);
+		const auto size = mReader->getEventResolution().value();
+		if (size.width > 1024 || size.height > 1024) {
+			throw std::invalid_argument("PackedEvents supports at most 1024 pixels per axis");
+		}
+		mPackedPublisher = create_publisher<dv_ros2_msgs::PackedEventsMessage>("events", 1000);
 	}
 
 	if (mParams.triggers) {
 		mTriggerPublisher = this->create_publisher<TriggerMessage>("triggers", 10);
-	}
-
-	if (!mParams.frames && !mParams.events) {
-		// Camera info is not published if frames nor events is enabled
-		return;
 	}
 
 	mCameraInfoPublisher = this->create_publisher<CameraInfoMessage>("camera_info", 10);
@@ -286,6 +294,7 @@ void CaptureNode::populateInfoMsg(const dv::camera::CameraGeometry &cameraGeomet
 }
 
 void CaptureNode::updateEventUndistortionParams() {
+	std::lock_guard lock(mFilterMutex);
 	mCameraInfoMsg = mRawCameraInfoMsg;
 	mUndistortMap.release();
 
@@ -381,6 +390,7 @@ dv::EventStore CaptureNode::undistortEvents(const dv::EventStore &events) {
 void CaptureNode::setCameraInfo(
 	const std::shared_ptr<sensor_msgs::srv::SetCameraInfo::Request> req,
 	std::shared_ptr<sensor_msgs::srv::SetCameraInfo::Response> rsp) {
+	std::lock_guard lock(mFilterMutex);
 	// Set camera info is usually called from a camera calibration pipeline, like the ros camera calibration.
 	mCameraInfoMsg = req->camera_info;
 	mRawCameraInfoMsg = mCameraInfoMsg;
@@ -400,6 +410,7 @@ void CaptureNode::setCameraInfo(
 void CaptureNode::setImuBiases(
 	const std::shared_ptr<dv_ros2_capture::srv::SetImuBiases::Request> req,
 	std::shared_ptr<dv_ros2_capture::srv::SetImuBiases::Response> rsp) {
+	std::lock_guard imuLock(mImuMutex);
 	if (mParams.unbiasedImuData && (!mAccBiases.isZero() || !mGyroBiases.isZero())) {
 		RCLCPP_ERROR(this->get_logger(), "Trying to set IMU biases on a camera capture node which publishes IMU data with biases subtracted.");
 		RCLCPP_ERROR(this->get_logger(), "The received biases will be ignored");
@@ -413,7 +424,7 @@ void CaptureNode::setImuBiases(
 	mGyroBiases = Eigen::Vector3f(req->gyro_biases.x, req->gyro_biases.y, req->gyro_biases.z);
 
 	try {
-		saveCalibration();
+		(void) saveCalibration();
 		rsp->success        = true;
 		rsp->status_message = "IMU biases stored in calibration file.";
 		RCLCPP_INFO(this->get_logger(), "Unbiasing output IMU messages.");
@@ -454,12 +465,17 @@ void CaptureNode::synchronizeCamera(
 void CaptureNode::setImuInfo(
 	const std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Request> req,
 	std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Response> rsp) {
+	std::lock_guard imuLock(mImuMutex);
 	mImuTimeOffset = req->imu_info.time_offset_micros;
 	geometry_msgs::msg::TransformStamped stampedTransform;
 	stampedTransform.transform         = req->imu_info.t_sc;
 	stampedTransform.header.frame_id   = mParams.imuFrameName;
 	stampedTransform.child_frame_id    = mParams.cameraFrameName;
-	mImuToCamTransforms->transforms[0] = stampedTransform;
+	if (!mImuToCamTransforms) {
+		mTransformPublisher = create_publisher<TransformsMessage>("/tf", 100);
+		mImuToCamTransforms.emplace();
+	}
+	mImuToCamTransforms->transforms.assign(1, stampedTransform);
 
 	Eigen::Quaternion<float> q(static_cast<float>(stampedTransform.transform.rotation.w),
 		static_cast<float>(stampedTransform.transform.rotation.x),
@@ -577,10 +593,9 @@ void CaptureNode::updateCalibrationSet() {
 		imuHasValues                    = true;
 	}
 
-	if (mImuTimeOffset > 0) {
-		imuCalibration.timeOffsetMicros = mImuTimeOffset;
-		imuHasValues                    = true;
-	}
+	// dv-processing defaults to -1. Explicitly save zero even for a new calibration.
+	imuCalibration.timeOffsetMicros = mImuTimeOffset;
+	imuHasValues = imuHasValues || mImuTimeOffset != 0;
 
 	if (imuCalibrationExists) {
 		mCalibration.updateImuCalibration(imuCalibration);
@@ -626,24 +641,27 @@ void CaptureNode::startCapture() {
 
 	if (mParams.events || mParams.frames) {
 		mCameraInfoThread = std::make_unique<std::thread>([this] {
-			rclcpp::Rate infoRate(25.0);
 			while (mSpinThread.load(std::memory_order_relaxed)) {
 				const auto currentTime = dv_ros2_msgs::toRosTime(mCurrentSeek);
 				if (mCameraInfoPublisher->get_subscription_count() > 0) {
+					std::lock_guard lock(mFilterMutex);
 					mCameraInfoMsg.header.stamp = currentTime;
 					mCameraInfoPublisher->publish(mCameraInfoMsg);
 				}
+				std::unique_lock imuLock(mImuMutex);
 				if (mImuToCamTransforms.has_value() && !mImuToCamTransforms->transforms.empty()) {
 					mImuToCamTransforms->transforms.back().header.stamp = currentTime;
 					mTransformPublisher->publish(*mImuToCamTransforms);
 				}
-				infoRate.sleep();
+				imuLock.unlock();
+				std::this_thread::sleep_for(40ms);
 			}
 		});
 	}
 }
 
 void CaptureNode::updateNoiseFilter(const bool enable, const int64_t backgroundActivityTime) {
+	std::lock_guard lock(mFilterMutex);
 	if (enable) {
 		// Create the filter and return
 		if (mNoiseFilter == nullptr) {
@@ -661,12 +679,24 @@ void CaptureNode::updateNoiseFilter(const bool enable, const int64_t backgroundA
 	}
 }
 
+// Consumers drain all sensor data through the latest cutoff. A slow
+// publisher can skip redundant wakeups without skipping sensor packets.
+bool CaptureNode::waitForTick(uint64_t &seen, int64_t &timestamp) {
+	std::unique_lock lock(mTickMutex);
+	mTick.wait(lock, [&] { return seen != mGeneration || !mSpinThread; });
+	if (seen == mGeneration) {
+		return false;
+	}
+	seen = mGeneration;
+	timestamp = mCutoff;
+	return true;
+}
+
 void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 	RCLCPP_INFO(this->get_logger(), "Spinning clock.");
 
-	double frequency = 1.0 / (static_cast<double>(timeIncrement) * 1e-6);
-
-	rclcpp::Rate sleepRate(frequency);
+	const auto period = std::chrono::microseconds(timeIncrement);
+	auto deadline = std::chrono::steady_clock::now();
 	if (start == -1) {
 		start         = std::numeric_limits<int64_t>::max() - 1;
 		end           = std::numeric_limits<int64_t>::max();
@@ -676,33 +706,43 @@ void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 
 	while (mSpinThread) {
 		if (mSynchronized.load(std::memory_order_relaxed)) {
-			if (mParams.frames) {
-				mFrameQueue.push(start);
+			{
+				std::lock_guard lock(mTickMutex);
+				mCutoff = std::min(start, end);
+				++mGeneration;
 			}
-			if (mParams.imu) {
-				mImuQueue.push(start);
-			}
-			if (mParams.events) {
-				mEventsQueue.push(start);
-			}
-			if (mParams.triggers) {
-				mTriggerQueue.push(start);
+			mTick.notify_all();
+			if (start >= end) {
+				break;
 			}
 			start += timeIncrement;
 		}
-
-		sleepRate.sleep();
-		// EOF or reader is disconnected
-		if (start >= end || !mReader->isRunning()) {
-			mSpinThread = false;
+		deadline += period;
+		const auto now = std::chrono::steady_clock::now();
+		if (deadline + period < now) {
+			deadline = now;
+		}
+		std::unique_lock lock(mTickMutex);
+		mTick.wait_until(lock, deadline, [this] { return !mSpinThread; });
+		if (!rclcpp::ok() || (timeIncrement == 0 && !mReader->isRunning())) {
+			break;
 		}
 	}
+	{
+		std::lock_guard lock(mTickMutex);
+		mSpinThread = false;
+	}
+	mTick.notify_all();
 }
 
 void CaptureNode::stop() {
 	RCLCPP_INFO(this->get_logger(), "Stopping the capture node.");
 
-	mSpinThread = false;
+	{
+		std::lock_guard lock(mTickMutex);
+		mSpinThread = false;
+	}
+	mTick.notify_all();
 	mClock.join();
 	if (mParams.frames) {
 		mFrameThread.join();
@@ -732,60 +772,101 @@ void CaptureNode::framePublisher() {
 
 	std::optional<dv::Frame> frame = std::nullopt;
 
-	while (mSpinThread) {
-		mFrameQueue.consume_all([&](const int64_t timestamp) {
-			if (!frame.has_value()) {
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				frame = mReader->getNextFrame();
+	uint64_t seen = 0;
+	int64_t timestamp;
+	while (waitForTick(seen, timestamp)) {
+		if (!frame.has_value()) {
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			frame = mReader->getNextFrame();
+		}
+		while (frame.has_value() && timestamp >= frame->timestamp) {
+			if (mFramePublisher->get_subscription_count() > 0) {
+				mFramePublisher->publish(
+					std::make_unique<ImageMessage>(dv_ros2_msgs::frameToRosImageMessage(*frame)));
 			}
-			while (frame.has_value() && timestamp >= frame->timestamp) {
-				if (mFramePublisher->get_subscription_count() > 0) {
-					mFramePublisher->publish(
-						std::make_unique<ImageMessage>(dv_ros2_msgs::frameToRosImageMessage(*frame)));
-				}
 
-				mCurrentSeek = frame->timestamp;
+			mCurrentSeek = frame->timestamp;
 
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				frame = mReader->getNextFrame();
-			}
-		});
-		std::this_thread::sleep_for(100us);
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			frame = mReader->getNextFrame();
+		}
 	}
 }
 
 void CaptureNode::imuPublisher() {
 	RCLCPP_INFO(this->get_logger(), "Spinning imuPublisher");
 
-	std::optional<std::vector<dv::IMU>> imuData = std::nullopt;
+	std::optional<std::vector<dv::IMU>> imuData;
+	std::optional<int64_t> previous;
+	std::vector<dv::IMU> run;
+	auto deadline = std::chrono::steady_clock::now();
+	const bool estimate = mEstimateImu;
+	if (estimate) {
+		RCLCPP_WARN(get_logger(), "Estimating repeated IMU times between event parser timestamps");
+	}
+	auto publish = [this](const dv::IMU &imu) {
+		auto msg = transformImuFrame(dv_ros2_msgs::toRosImuMessage(imu, mImuTimeOffset));
+		msg.header.frame_id = mParams.transformImuToCameraFrame ? mParams.cameraFrameName : mParams.imuFrameName;
+		mImuPublisher->publish(std::make_unique<ImuMessage>(std::move(msg)));
+	};
 
-	while (mSpinThread) {
-		mImuQueue.consume_all([&](const int64_t timestamp) {
-			if (!imuData.has_value()) {
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				imuData = mReader->getNextImuBatch();
-			}
-			while (imuData.has_value() && !imuData->empty() && timestamp >= imuData->back().timestamp) {
+	uint64_t seen = 0;
+	int64_t timestamp;
+	while (waitForTick(seen, timestamp)) {
+		if (!imuData.has_value()) {
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			imuData = mReader->getNextImuBatch();
+		}
+		while (imuData.has_value() && !imuData->empty() && timestamp >= imuData->back().timestamp) {
+			{
+				std::lock_guard lock(mImuMutex);
 				if (mImuPublisher->get_subscription_count() > 0) {
-					for (auto &imu : *imuData) {
-						imu.timestamp += mImuTimeOffset;
-						mImuPublisher->publish(
-							std::make_unique<ImuMessage>(transformImuFrame(dv_ros2_msgs::toRosImuMessage(imu))));
+					for (const auto &imu : *imuData) {
+						if (previous && imu.timestamp <= *previous) {
+							RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+								"Repeated or decreasing raw IMU timestamps from dv-processing");
+						}
+						previous = imu.timestamp;
+						if (!estimate) {
+							publish(imu);
+							continue;
+						}
+						if (!run.empty() && run.front().timestamp != imu.timestamp) {
+							dv_ros2_msgs::emitImuRun(run, imu.timestamp, publish);
+						}
+						if (run.empty()) {
+							deadline = std::chrono::steady_clock::now() + 20ms;
+						}
+						run.push_back(imu);
+						if (run.size() > 64) {
+							dv_ros2_msgs::emitImuRun(run, imu.timestamp, publish);
+						}
 					}
 				}
-
-				mCurrentSeek = imuData->back().timestamp;
-
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				imuData = mReader->getNextImuBatch();
+				else {
+					run.clear();
+					previous.reset();
+				}
 			}
 
-			// If value present but empty, we don't want to keep it for later spins.
-			if (imuData.has_value() && imuData->empty()) {
-				imuData = std::nullopt;
-			}
-		});
-		std::this_thread::sleep_for(100us);
+			mCurrentSeek = imuData->back().timestamp;
+
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			imuData = mReader->getNextImuBatch();
+		}
+
+		// If value present but empty, we don't want to keep it for later spins.
+		if (imuData.has_value() && imuData->empty()) {
+			imuData = std::nullopt;
+		}
+		if (!run.empty() && std::chrono::steady_clock::now() >= deadline) {
+			std::lock_guard lock(mImuMutex);
+			dv_ros2_msgs::emitImuRun(run, run.front().timestamp, publish);
+		}
+	}
+	if (!run.empty() && rclcpp::ok()) {
+		std::lock_guard lock(mImuMutex);
+		dv_ros2_msgs::emitImuRun(run, run.front().timestamp, publish);
 	}
 }
 
@@ -794,32 +875,31 @@ void CaptureNode::triggerPublisher() {
 
 	std::optional<std::vector<dv::Trigger>> triggerData = std::nullopt;
 
-	while (mSpinThread) {
-		mTriggerQueue.consume_all([&](const int64_t timestamp) {
-			if (!triggerData.has_value()) {
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				triggerData = mReader->getNextTriggerBatch();
-			}
-			while (triggerData.has_value() && !triggerData->empty() && timestamp >= triggerData->back().timestamp) {
-				if (mTriggerPublisher->get_subscription_count() > 0) {
-					for (const auto &trigger : *triggerData) {
-						mTriggerPublisher->publish(
-							std::make_unique<TriggerMessage>(dv_ros2_msgs::toRosTriggerMessage(trigger)));
-					}
+	uint64_t seen = 0;
+	int64_t timestamp;
+	while (waitForTick(seen, timestamp)) {
+		if (!triggerData.has_value()) {
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			triggerData = mReader->getNextTriggerBatch();
+		}
+		while (triggerData.has_value() && !triggerData->empty() && timestamp >= triggerData->back().timestamp) {
+			if (mTriggerPublisher->get_subscription_count() > 0) {
+				for (const auto &trigger : *triggerData) {
+					mTriggerPublisher->publish(
+						std::make_unique<TriggerMessage>(dv_ros2_msgs::toRosTriggerMessage(trigger)));
 				}
-
-				mCurrentSeek = triggerData->back().timestamp;
-
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				triggerData = mReader->getNextTriggerBatch();
 			}
 
-			// If value present but empty, we don't want to keep it for later spins.
-			if (triggerData.has_value() && triggerData->empty()) {
-				triggerData = std::nullopt;
-			}
-		});
-		std::this_thread::sleep_for(100us);
+			mCurrentSeek = triggerData->back().timestamp;
+
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			triggerData = mReader->getNextTriggerBatch();
+		}
+
+		// If value present but empty, we don't want to keep it for later spins.
+		if (triggerData.has_value() && triggerData->empty()) {
+			triggerData = std::nullopt;
+		}
 	}
 }
 
@@ -830,45 +910,45 @@ void CaptureNode::eventsPublisher() {
 
 	cv::Size resolution = mReader->getEventResolution().value();
 
-	while (mSpinThread) {
-		mEventsQueue.consume_all([&](const int64_t timestamp) {
-			if (!events.has_value()) {
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				events = mReader->getNextEventBatch();
-			}
-			while (events.has_value() && !events->isEmpty() && timestamp >= events->getHighestTime()) {
-				dv::EventStore store;
-				if (mNoiseFilter != nullptr) {
+	uint64_t seen = 0;
+	int64_t timestamp;
+	while (waitForTick(seen, timestamp)) {
+		if (!events.has_value()) {
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			events = mReader->getNextEventBatch();
+		}
+		while (events.has_value() && !events->isEmpty() && timestamp >= events->getHighestTime()) {
+			const bool subscribed = mPackedPublisher->get_subscription_count() > 0;
+			std::optional<dv::EventStore> filtered;
+			{
+				std::lock_guard lock(mFilterMutex);
+				if (mNoiseFilter) {
+					// Keep filter history up to date even between recordings.
 					mNoiseFilter->accept(*events);
-					store = mNoiseFilter->generateEvents();
+					filtered = mNoiseFilter->generateEvents();
 				}
-				else {
-					store = *events;
+				if (subscribed && mParams.undistortEvents) {
+					filtered = undistortEvents(filtered ? *filtered : *events);
 				}
-
-				if (mParams.undistortEvents) {
-                    auto start_time = std::chrono::high_resolution_clock::now();
-					store = undistortEvents(store);
-                    auto end_time = std::chrono::high_resolution_clock::now();
-				}
-
-				if (mEventArrayPublisher->get_subscription_count() > 0) {
-					mEventArrayPublisher->publish(
-						std::make_unique<EventArrayMessage>(dv_ros2_msgs::toRosEventsMessage(store, resolution)));
-				}
-
-				mCurrentSeek = events->getHighestTime();
-
-				std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-				events = mReader->getNextEventBatch();
+			}
+			const auto &store = filtered ? *filtered : *events;
+			if (subscribed && !store.isEmpty()) {
+				dv_ros2_msgs::packEvents(store, resolution, [this](dv_ros2_msgs::PackedEventsMessage &&msg) {
+					msg.header.frame_id = mParams.cameraFrameName;
+					mPackedPublisher->publish(std::make_unique<dv_ros2_msgs::PackedEventsMessage>(std::move(msg)));
+				});
 			}
 
-			// If value present but empty, we don't want to keep it for later spins.
-			if (events.has_value() && events->isEmpty()) {
-				events = std::nullopt;
-			}
-		});
-		std::this_thread::sleep_for(100us);
+			mCurrentSeek = events->getHighestTime();
+
+			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
+			events = mReader->getNextEventBatch();
+		}
+
+		// If value present but empty, we don't want to keep it for later spins.
+		if (events.has_value() && events->isEmpty()) {
+			events = std::nullopt;
+		}
 	}
 }
 
@@ -901,13 +981,12 @@ void CaptureNode::runDiscovery(const std::string &syncServiceName) {
 		message.publishing_triggers = mParams.triggers;
 		message.sync_service_topic  = syncServiceName;
 		// 5 Hz is enough
-		rclcpp::Rate rate(5.0);
 		while (mSpinThread) {
 			if (mDiscoveryPublisher->get_subscription_count() > 0) {
 				message.header.stamp = this->now();
 				mDiscoveryPublisher->publish(message);
 			}
-			rate.sleep();
+			std::this_thread::sleep_for(200ms);
 		}
 	});
 }
@@ -1142,8 +1221,18 @@ void CaptureNode::configureCameraHardware() {
 		dvxplorerm->setImuAccelFilter(parseAccelFilter(mParams.imuAccelFilter));
 		dvxplorerm->setImuGyroFilter(parseGyroFilter(mParams.imuGyroFilter));
 
+		// IMU samples inherit the event parser's latest timestamp. Flush sensor
+		// data frequently even when event activity is low.
+		const auto timeout = std::chrono::microseconds{mParams.mipiTimeoutUs};
+		dvxplorerm->setMIPITimeoutValue(timeout);
+		dvxplorerm->setMIPITimeoutEnable(true);
+		const auto actual = dvxplorerm->getMIPITimeoutValue();
+		if (!dvxplorerm->getMIPITimeoutEnable() || actual != timeout) {
+			throw std::runtime_error(fmt::format(
+				"DVXplorerM failed to enable mipiTimeoutUs={} (read back {} us)", timeout.count(), actual.count()));
+		}
 		dvxplorerm->setTimeInterval(std::chrono::microseconds{mParams.timeIncrement});
-		RCLCPP_INFO(this->get_logger(), "DVXplorerM camera configured.");
+		RCLCPP_INFO(get_logger(), "DVXplorerM MIPI timeout verified at %ld us", actual.count());
 	}
 
 	// Register the parameter change callback for runtime tuning
@@ -1174,11 +1263,12 @@ rcl_interfaces::msg::SetParametersResult CaptureNode::onParameterChange(
 			continue;
 		}
 
-			if (name == "undistortEvents") {
-				mParams.undistortEvents = param.as_bool();
-				updateEventUndistortionParams();
-				continue;
-			}
+		if (name == "undistortEvents") {
+			std::lock_guard lock(mFilterMutex);
+			mParams.undistortEvents = param.as_bool();
+			updateEventUndistortionParams();
+			continue;
+		}
 
 		auto *davis = dynamic_cast<dv::io::camera::DAVIS *>(mReader.get());
 		if (davis != nullptr) {

@@ -10,6 +10,7 @@ find_package(builtin_interfaces REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Event.msg"
   "msg/EventArray.msg"
+  "msg/PackedEvents.msg"
   "msg/Trigger.msg"
   DEPENDENCIES std_msgs sensor_msgs builtin_interfaces
 )

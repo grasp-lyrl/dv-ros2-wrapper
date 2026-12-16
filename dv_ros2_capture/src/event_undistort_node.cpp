@@ -28,9 +28,9 @@ public:
 			mCalibration.fisheye ? "fisheye" : "plumb-bob");
 
 		// Reliable, matching the capture node's /events.
-		mPublisher  = this->create_publisher<dv_ros2_msgs::EventArrayMessage>(outputTopic, 100);
-		mSubscriber = this->create_subscription<dv_ros2_msgs::EventArrayMessage>(
-			inputTopic, 100, [this](const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &events) {
+		mPublisher  = this->create_publisher<dv_ros2_msgs::PackedEventsMessage>(outputTopic, 100);
+		mSubscriber = this->create_subscription<dv_ros2_msgs::PackedEventsMessage>(
+			inputTopic, 100, [this](const dv_ros2_msgs::PackedEventsMessage::ConstSharedPtr &events) {
 				this->onEvents(events);
 			});
 
@@ -55,34 +55,35 @@ private:
 			size.height, Knew.at<double>(0, 0), Knew.at<double>(1, 1), Knew.at<double>(0, 2), Knew.at<double>(1, 2));
 	}
 
-	void onEvents(const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &msg) {
+	void onEvents(const dv_ros2_msgs::PackedEventsMessage::ConstSharedPtr &msg) {
 		if (mRemap.empty()) {
 			buildMap(cv::Size(static_cast<int>(msg->width), static_cast<int>(msg->height)));
 		}
 
-		auto out    = std::make_unique<dv_ros2_msgs::EventArrayMessage>();
-		out->header = msg->header;
-		out->width  = static_cast<uint32_t>(mRemap.width());
-		out->height = static_cast<uint32_t>(mRemap.height());
-		out->events.reserve(msg->events.size());
-
-		for (const auto &event : msg->events) {
-			uint16_t ux = 0;
-			uint16_t uy = 0;
-			if (mRemap(event.x, event.y, ux, uy)) {
-				auto &undistorted = out->events.emplace_back(event);
-				undistorted.x     = ux;
-				undistorted.y     = uy;
+		try {
+			dv::EventStore rectified;
+			for (const auto &event : dv_ros2_msgs::toEventStore(*msg)) {
+				uint16_t ux = 0, uy = 0;
+				if (mRemap(event.x(), event.y(), ux, uy)) {
+					rectified.emplace_back(event.timestamp(), ux, uy, event.polarity());
+				}
 			}
+			// Dropping pixels changes deltas and can introduce gaps above 2047 us.
+			dv_ros2_msgs::packEvents(rectified, cv::Size(mRemap.width(), mRemap.height()),
+				[&](dv_ros2_msgs::PackedEventsMessage &&out) {
+					out.header.frame_id = msg->header.frame_id;
+					mPublisher->publish(std::make_unique<dv_ros2_msgs::PackedEventsMessage>(std::move(out)));
+				});
 		}
-
-		mPublisher->publish(std::move(out));
+		catch (const std::invalid_argument &error) {
+			RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "%s", error.what());
+		}
 	}
 
 	OpenCvCalibration mCalibration;
 	PixelRemap mRemap;
-	rclcpp::Publisher<dv_ros2_msgs::EventArrayMessage>::SharedPtr mPublisher;
-	rclcpp::Subscription<dv_ros2_msgs::EventArrayMessage>::SharedPtr mSubscriber;
+	rclcpp::Publisher<dv_ros2_msgs::PackedEventsMessage>::SharedPtr mPublisher;
+	rclcpp::Subscription<dv_ros2_msgs::PackedEventsMessage>::SharedPtr mSubscriber;
 };
 
 } // namespace dv_capture_node

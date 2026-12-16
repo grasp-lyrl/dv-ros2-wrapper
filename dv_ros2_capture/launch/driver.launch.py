@@ -9,6 +9,8 @@ from launch_ros.descriptions import ComposableNode
 from launch_ros.substitutions import FindPackageShare
 
 driver_args = [
+    DeclareLaunchArgument('estimate_imu_times', default_value='false',
+                          choices=['true', 'false']),
     DeclareLaunchArgument('visualization_enable', default_value='false'),
     DeclareLaunchArgument(
         'bag_prefix', default_value='/data/nf1_',
@@ -35,7 +37,9 @@ def generate_launch_description():
                     package='dv_ros2_capture',
                     plugin='dv_capture_node::CaptureNode',
                     name='capture_node',
-                    parameters=[settings_file, dynamic_file],
+                    parameters=[settings_file, dynamic_file, {
+                        'estimateRepeatedImuTimes': LaunchConfiguration('estimate_imu_times'),
+                    }],
                     extra_arguments=[{'use_intra_process_comms': True}],
                 ),
                 ComposableNode(

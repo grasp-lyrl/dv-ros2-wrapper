@@ -1,10 +1,15 @@
 /**:
   ros__parameters:
-    # The time between two timestamps
+    # ROS capture tick and dv-processing packet interval in microseconds
     timeIncrement: 1000
+    # Live DVXplorerM only. Shorter sensor transfers reduce repeated raw IMU
+    # timestamps. Set to 2000 to restore the dv-processing 2.1.1 default.
+    mipiTimeoutUs: 250
+    # Retain raw IMU timestamps. driver.launch.py also exposes estimate_imu_times.
+    estimateRepeatedImuTimes: false
     # If true, sensor_msgs Image of the camera frames is published
     frames: false
-    # If true, dv_ros EventArray containing the events batch is published
+    # If true, publish dv_ros2_msgs/PackedEvents on events
     events: true
     # If true, sensor_msgs Imu containing Imu data is published
     imu: true

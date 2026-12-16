@@ -10,6 +10,7 @@ from launch_ros.substitutions import FindPackageShare
 
 monodepth_args = [
     DeclareLaunchArgument('model_path', description='AOTI .pt2 from export_f3_aoti.py --module depth'),
+    DeclareLaunchArgument('event_format', default_value='packed', choices=['packed', 'legacy']),
     DeclareLaunchArgument('events_topic', default_value='/neurofly1/events'),
     DeclareLaunchArgument('capture', default_value='true',
                           description='Run the event camera in this container as neurofly1; false for bag replays'),
@@ -46,6 +47,7 @@ def generate_launch_description():
                     plugin='dv_monodepth_node::MonoDepthNode',
                     name='monodepth_node',
                     parameters=[config_file, {
+                        'event_format': LaunchConfiguration('event_format'),
                         'input_topic': LaunchConfiguration('events_topic'),
                         'model_path': LaunchConfiguration('model_path'),
                     }],

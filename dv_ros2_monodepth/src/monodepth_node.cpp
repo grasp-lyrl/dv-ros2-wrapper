@@ -59,11 +59,16 @@ MonoDepthNode::MonoDepthNode(const rclcpp::NodeOptions &options) : rclcpp::Node(
 	});
 
 	// Best effort: a late event batch is worth less than a fresh one.
-	mEventSubscriber = this->create_subscription<dv_ros2_msgs::EventArrayMessage>(
-		mParams.inputTopic, rclcpp::SensorDataQoS(),
-		[this](const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &events) {
-			this->eventCallback(events);
-		});
+	const auto format = declare_parameter<std::string>("event_format", "packed");
+	if (format == "packed") {
+		subscribeEvents<dv_ros2_msgs::PackedEventsMessage>();
+	}
+	else if (format == "legacy") {
+		subscribeEvents<dv_ros2_msgs::EventArrayMessage>();
+	}
+	else {
+		throw std::invalid_argument("event_format must be packed or legacy");
+	}
 
 	mJobId = mSlicer.doEveryTimeInterval(std::chrono::milliseconds(mParams.windowMs),
 		[this](const dv::EventStore &events) {
@@ -171,13 +176,18 @@ void MonoDepthNode::ensureCapacity(int64_t rows) {
 		capacity, static_cast<double>(capacity * 4 * sizeof(float)) / (1024.0 * 1024.0));
 }
 
-void MonoDepthNode::eventCallback(const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &events) {
-	try {
-		mSlicer.accept(dv_ros2_msgs::toEventStore(*events));
-	}
-	catch (const std::out_of_range &exception) {
-		RCLCPP_WARN(this->get_logger(), "Dropping out-of-order event batch: %s", exception.what());
-	}
+template<class Message>
+void MonoDepthNode::subscribeEvents() {
+	mEventSubscriber = create_subscription<Message>(mParams.inputTopic, rclcpp::SensorDataQoS(),
+		[this](typename Message::ConstSharedPtr events) {
+			try {
+				mSlicer.accept(dv_ros2_msgs::toEventStore(*events));
+			}
+			catch (const std::exception &exception) {
+				RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+					"Dropping event batch: %s", exception.what());
+			}
+		});
 }
 
 void MonoDepthNode::windowCallback(const dv::EventStore &events) {

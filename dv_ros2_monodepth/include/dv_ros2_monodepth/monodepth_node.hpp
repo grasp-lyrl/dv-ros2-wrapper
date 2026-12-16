@@ -69,7 +69,8 @@ private:
 	/// Grow the event buffers to hold at least `rows` events.
 	void ensureCapacity(int64_t rows);
 
-	void eventCallback(const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &events);
+	template<class Message>
+	void subscribeEvents();
 
 	/// Hands a completed window to the inference thread.
 	void windowCallback(const dv::EventStore &events);
@@ -89,7 +90,7 @@ private:
 
 	Params mParams;
 
-	rclcpp::Subscription<dv_ros2_msgs::EventArrayMessage>::SharedPtr mEventSubscriber;
+	rclcpp::SubscriptionBase::SharedPtr mEventSubscriber;
 	rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr mDisparityPublisher;
 	rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr mVisualizationPublisher;
 

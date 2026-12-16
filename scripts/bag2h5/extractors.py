@@ -91,6 +91,30 @@ class EventArrayExtractor(Extractor):
         )
 
 
+class PackedEventsExtractor(Extractor):
+    """Decode the independent delta stream of a DV PackedEvents packet."""
+
+    NAME = 'packed_events'
+    MSGTYPES = ('dv_ros2_msgs/msg/PackedEvents',)
+
+    def __call__(self, msg, bag_time_us, use_bag_time):
+        words = np.asarray(msg.words, dtype=np.uint32)
+        if not words.size:
+            return None
+        if words[0] >> 21 or not (0 < msg.width <= 1024 and 0 < msg.height <= 1024):
+            raise ValueError('Invalid PackedEvents dimensions or initial delta')
+        x = (words & 1023).astype(np.uint16)
+        y = ((words >> 10) & 1023).astype(np.uint16)
+        if x.max() >= msg.width or y.max() >= msg.height:
+            raise ValueError('Packed event outside sensor bounds')
+        t = np.cumsum(words >> 21, dtype=np.int64)
+        t += stamp_us(msg.header)
+        return Batch(
+            columns={'x': x, 'y': y, 't': t, 'p': ((words >> 20) & 1).astype(np.uint8)},
+            attrs={'height': int(msg.height), 'width': int(msg.width)},
+        )
+
+
 class EventPacketExtractor(Extractor):
     """event_camera_msgs `EventPacket`, whose payload is an encoded byte stream.
 
@@ -451,7 +475,7 @@ class ScalarExtractor(Extractor):
 
 
 _CLASSES: tuple[type[Extractor], ...] = (
-    EventArrayExtractor, EventPacketExtractor, ImuExtractor, OdometryExtractor,
+    EventArrayExtractor, PackedEventsExtractor, EventPacketExtractor, ImuExtractor, OdometryExtractor,
     PoseExtractor, RangeExtractor, NavSatFixExtractor, MagneticFieldExtractor,
     SensorScalarExtractor, ImageExtractor, CompressedImageExtractor,
     MultiArrayExtractor, ScalarExtractor,

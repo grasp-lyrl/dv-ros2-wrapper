@@ -63,7 +63,10 @@ install(TARGETS capture_node_component event_undistort_component
   RUNTIME DESTINATION bin
 )
 
-install(TARGETS capture_node
+add_executable(packed_subscriber examples/packed_subscriber.cpp)
+ament_target_dependencies(packed_subscriber rclcpp dv_ros2_msgs)
+
+install(TARGETS capture_node packed_subscriber
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -78,6 +81,13 @@ install(DIRECTORY config/
 install(DIRECTORY include/
   DESTINATION include
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_capture_parameters tests/parameters_loader_tests.cpp)
+  ament_target_dependencies(test_capture_parameters rclcpp)
+  target_link_libraries(test_capture_parameters capture_node_component)
+endif()
 
 ament_export_dependencies(rosidl_default_runtime)
 

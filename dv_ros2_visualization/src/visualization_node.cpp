@@ -17,21 +17,16 @@ public:
 		framePublisher_ = this->create_publisher<dv_ros2_msgs::ImageMessage>("image", 10);
 
 		// ConstSharedPtr lets subscribers share one intra-process buffer instead of copying.
-		eventSubscriber_ = this->create_subscription<dv_ros2_msgs::EventArrayMessage>(
-			"events", 200,
-			[this](const dv_ros2_msgs::EventArrayMessage::ConstSharedPtr &events) {
-				if (visualizer_ == nullptr) {
-					visualizer_ = std::make_unique<dv::visualization::EventVisualizer>(
-						cv::Size(events->width, events->height));
-				}
-
-				try {
-					slicer_.accept(dv_ros2_msgs::toEventStore(*events));
-				}
-				catch (std::out_of_range &exception) {
-					RCLCPP_WARN(this->get_logger(), "%s", exception.what());
-				}
-			});
+		const auto format = declare_parameter<std::string>("event_format", "packed");
+		if (format == "packed") {
+			subscribe<dv_ros2_msgs::PackedEventsMessage>();
+		}
+		else if (format == "legacy") {
+			subscribe<dv_ros2_msgs::EventArrayMessage>();
+		}
+		else {
+			throw std::invalid_argument("event_format must be packed or legacy");
+		}
 
 		slicer_.doEveryTimeInterval(33ms, [this](const dv::EventStore &events) {
 			if (visualizer_ != nullptr) {
@@ -44,10 +39,32 @@ public:
 	}
 
 private:
+	template<class Message>
+	void subscribe() {
+		eventSubscriber_ = create_subscription<Message>("events", 200,
+			[this](typename Message::ConstSharedPtr events) {
+				try {
+					// Both overloads recover individual event times in camera microseconds.
+					auto store = dv_ros2_msgs::toEventStore(*events);
+					if (store.isEmpty()) {
+						return;
+					}
+					if (!visualizer_) {
+						visualizer_ = std::make_unique<dv::visualization::EventVisualizer>(
+							cv::Size(events->width, events->height));
+					}
+					slicer_.accept(store);
+				}
+				catch (const std::exception &exception) {
+					RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "%s", exception.what());
+				}
+			});
+	}
+
 	dv::EventStreamSlicer slicer_;
 	std::unique_ptr<dv::visualization::EventVisualizer> visualizer_ = nullptr;
 	rclcpp::Publisher<dv_ros2_msgs::ImageMessage>::SharedPtr framePublisher_;
-	rclcpp::Subscription<dv_ros2_msgs::EventArrayMessage>::SharedPtr eventSubscriber_;
+	rclcpp::SubscriptionBase::SharedPtr eventSubscriber_;
 };
 
 } // namespace dv_visualization_node

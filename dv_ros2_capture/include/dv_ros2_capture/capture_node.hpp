@@ -13,7 +13,7 @@
 
 #include "parameters_loader.hpp"
 
-#include <boost/lockfree/spsc_queue.hpp>
+#include <condition_variable>
 
 #include <opencv2/core.hpp>
 
@@ -34,7 +34,6 @@
 #include <thread>
 
 namespace dv_capture_node {
-using TimestampQueue = boost::lockfree::spsc_queue<int64_t, boost::lockfree::capacity<1000>>;
 
 using TransformMessage  = geometry_msgs::msg::TransformStamped;
 using TransformsMessage = tf2_msgs::msg::TFMessage;
@@ -80,7 +79,7 @@ private:
 	rclcpp::Publisher<dv_ros2_msgs::ImageMessage>::SharedPtr mFramePublisher;
 	rclcpp::Publisher<dv_ros2_msgs::CameraInfoMessage>::SharedPtr mCameraInfoPublisher;
 	rclcpp::Publisher<dv_ros2_msgs::ImuMessage>::SharedPtr mImuPublisher;
-	rclcpp::Publisher<dv_ros2_msgs::EventArrayMessage>::SharedPtr mEventArrayPublisher;
+	rclcpp::Publisher<dv_ros2_msgs::PackedEventsMessage>::SharedPtr mPackedPublisher;
 	rclcpp::Publisher<dv_ros2_msgs::TriggerMessage>::SharedPtr mTriggerPublisher;
 	rclcpp::Publisher<TransformsMessage>::SharedPtr mTransformPublisher;
 	rclcpp::Publisher<DiscoveryMessage>::SharedPtr mDiscoveryPublisher;
@@ -104,15 +103,16 @@ private:
 
 	// threads related
 	std::thread mFrameThread;
-	TimestampQueue mFrameQueue;
 	std::thread mImuThread;
-	TimestampQueue mImuQueue;
 	std::thread mEventsThread;
-	TimestampQueue mEventsQueue;
 	std::thread mTriggerThread;
-	TimestampQueue mTriggerQueue;
 	std::atomic<bool> mSpinThread = true;
 	std::thread mClock;
+	std::mutex mTickMutex;
+	std::condition_variable mTick;
+	uint64_t mGeneration = 0;
+	int64_t mCutoff = 0;
+	bool waitForTick(uint64_t &seen, int64_t &timestamp);
 	std::thread mSyncThread;
 	std::unique_ptr<std::thread> mDiscoveryThread = nullptr;
 	std::recursive_mutex mReaderMutex;
@@ -124,6 +124,9 @@ private:
 
 	dv::camera::CalibrationSet mCalibration;
 
+	std::mutex mImuMutex;
+	std::recursive_mutex mFilterMutex;
+	bool mEstimateImu = false;
 	int64_t mImuTimeOffset      = 0;
 	Eigen::Vector3f mAccBiases  = Eigen::Vector3f::Zero();
 	Eigen::Vector3f mGyroBiases = Eigen::Vector3f::Zero();

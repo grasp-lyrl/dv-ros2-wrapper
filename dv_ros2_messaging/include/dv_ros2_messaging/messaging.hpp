@@ -6,6 +6,9 @@
 #include <dv-processing/exception/exception.hpp>
 
 #include <dv_ros2_msgs/msg/event_array.hpp>
+#include <dv_ros2_msgs/msg/packed_events.hpp>
+#include <stdexcept>
+#include <algorithm>
 #include <dv_ros2_msgs/msg/trigger.hpp>
 
 #include <opencv2/core.hpp>
@@ -86,8 +89,14 @@ using TriggerMessage = dv_ros2_msgs::msg::Trigger;
  */
 [[nodiscard]] inline builtin_interfaces::msg::Time toRosTime(const int64_t timestamp) {
 	builtin_interfaces::msg::Time t;
-	t.sec     = static_cast<int32_t>(timestamp / 1'000'000);
-	t.nanosec = static_cast<uint32_t>((timestamp % 1'000'000) * 1'000);
+	auto seconds = timestamp / 1'000'000;
+	auto micros = timestamp % 1'000'000;
+	if (micros < 0) {
+		--seconds;
+		micros += 1'000'000;
+	}
+	t.sec = static_cast<int32_t>(seconds);
+	t.nanosec = static_cast<uint32_t>(micros * 1'000);
 	return t;
 }
 
@@ -166,9 +175,9 @@ using TriggerMessage = dv_ros2_msgs::msg::Trigger;
  * @param imu DV IMU measurement
  * @return ROS2 Imu message
  */
-[[nodiscard]] inline ImuMessage toRosImuMessage(const dv::IMU &imu) {
+[[nodiscard]] inline ImuMessage toRosImuMessage(const dv::IMU &imu, int64_t offsetMicros = 0) {
 	ImuMessage imuMessage;
-	imuMessage.header.stamp = toRosTime(imu.timestamp);
+	imuMessage.header.stamp = toRosTime(imu.timestamp - offsetMicros);
 
 	constexpr float deg2rad = std::numbers::pi_v<float> / 180.0f;
 	constexpr float earthG  = 9.81007f;
@@ -193,6 +202,85 @@ using TriggerMessage = dv_ros2_msgs::msg::Trigger;
 	msg.timestamp = toRosTime(trigger.timestamp);
 	msg.type      = static_cast<int8_t>(trigger.type);
 	return msg;
+}
+
+// Estimate only repeated stamps bracketed by distinct parser timestamps.
+// The caller retains the final run until the next batch or a timeout.
+template<class Emit>
+void emitImuRun(std::vector<dv::IMU> &run, int64_t next, Emit emit) {
+	if (run.empty()) {
+		return;
+	}
+	const auto start = run.front().timestamp;
+	const auto count = static_cast<int64_t>(run.size());
+	const auto span = next - start;
+	// Preserve raw stamps across resets, long stalls and startup bursts.
+	const bool interpolate = span >= count && span <= 20'000 && count <= 64;
+	for (int64_t i = 0; i < count; ++i) {
+		auto sample = run[i];
+		if (interpolate) {
+			sample.timestamp = start + i * span / count;
+		}
+		emit(sample);
+	}
+	run.clear();
+}
+
+using PackedEventsMessage = dv_ros2_msgs::msg::PackedEvents;
+
+// Restart at gaps that cannot be represented. Never truncate a timestamp.
+template<class Emit>
+void packEvents(const dv::EventStore &events, cv::Size resolution, Emit emit) {
+	if (resolution.width <= 0 || resolution.height <= 0 || resolution.width > 1024 || resolution.height > 1024) {
+		throw std::invalid_argument("PackedEvents requires dimensions in [1, 1024]");
+	}
+	PackedEventsMessage msg;
+	int64_t previous = 0;
+	for (const auto &event : events) {
+		if (event.x() < 0 || event.x() >= resolution.width || event.y() < 0 || event.y() >= resolution.height) {
+			throw std::invalid_argument("Event outside sensor bounds");
+		}
+		auto delta = event.timestamp() - previous;
+		if (msg.words.empty() || delta < 0 || delta > 2047) {
+			if (!msg.words.empty()) {
+				emit(std::move(msg));
+				msg = PackedEventsMessage{};
+			}
+			msg.header.stamp = toRosTime(event.timestamp());
+			msg.width = resolution.width;
+			msg.height = resolution.height;
+			msg.words.reserve(std::min<size_t>(events.size(), 4096));
+			delta = 0;
+		}
+		msg.words.push_back(static_cast<uint32_t>(event.x()) | (static_cast<uint32_t>(event.y()) << 10)
+			| (static_cast<uint32_t>(event.polarity()) << 20) | (static_cast<uint32_t>(delta) << 21));
+		previous = event.timestamp();
+	}
+	if (!msg.words.empty()) {
+		emit(std::move(msg));
+	}
+}
+
+[[nodiscard]] inline dv::EventStore toEventStore(const PackedEventsMessage &msg) {
+	if (msg.words.empty()) {
+		return {};
+	}
+	if ((msg.words.front() >> 21) != 0 || msg.width > 1024 || msg.height > 1024) {
+		throw std::invalid_argument("Invalid PackedEvents header or initial delta");
+	}
+	auto packet = std::make_shared<dv::EventPacket>();
+	packet->elements.reserve(msg.words.size());
+	auto timestamp = toDvTime(msg.header.stamp);
+	for (const auto word : msg.words) {
+		const auto x = word & 1023u;
+		const auto y = (word >> 10) & 1023u;
+		if (x >= msg.width || y >= msg.height) {
+			throw std::invalid_argument("Event outside sensor bounds");
+		}
+		timestamp += word >> 21;
+		packet->elements.emplace_back(timestamp, x, y, (word >> 20) & 1u);
+	}
+	return dv::EventStore(std::const_pointer_cast<const dv::EventPacket>(packet));
 }
 
 [[nodiscard]] inline EventArrayMessage toRosEventsMessage(const dv::EventStore &events, const cv::Size &resolution) {

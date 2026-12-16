@@ -39,6 +39,9 @@ struct Params {
 	int contrastThresholdOn  = 9;
 	int contrastThresholdOff = 9;
 
+	// Live DVXplorerM sensor transfer timeout, independent of timeIncrement.
+	int64_t mipiTimeoutUs = 250;
+
 	// DVXplorer/DVXplorerM IMU (BMI160) data rate and filter (oversampling).
 	// Rate strings: accel ∈ {12.5Hz, 25Hz, 50Hz, 100Hz, 200Hz, 400Hz, 800Hz, 1600Hz}
 	//               gyro  ∈ {25Hz, 50Hz, 100Hz, 200Hz, 400Hz, 800Hz, 1600Hz, 3200Hz}

@@ -44,11 +44,13 @@ ros2 launch dv_ros2_capture driver.launch.py
 
 You should see events and IMU frames streaming from the connected iniVation camera.
 
-## Compatibility
+## Event stream and compatibility
 
-The message types for events are designed to be compatible with types available in
-[rpg_dvs_ros](https://github.com/uzh-rpg/rpg_dvs_ros), enabling communication with nodes developed using those event
-message types (`Event` and `EventArray`).
+The capture node publishes **one** event topic, `events`, of type
+`dv_ros2_msgs/msg/PackedEvents`. This changes the type on the existing topic.
+Rebuild the workspace and migrate external subscribers before recording.
+The [capture guide](dv_ros2_capture/README.md#subscribing-to-events) includes
+C++ examples, bag conversion, and IMU timing checks.
 
 ## Repository structure
 

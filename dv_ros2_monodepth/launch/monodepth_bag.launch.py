@@ -14,6 +14,7 @@ bag_args = [
     DeclareLaunchArgument('model_path', description='AOTI .pt2 from export_f3_aoti.py'),
     DeclareLaunchArgument('bag', default_value='',
                           description='Bag to replay once; leave empty to play one yourself'),
+    DeclareLaunchArgument('event_format', default_value='packed', choices=['packed', 'legacy']),
     DeclareLaunchArgument('events_topic', default_value='/neurofly1/events'),
     DeclareLaunchArgument('visualization_enable', default_value='true'),
     DeclareLaunchArgument('rviz', default_value='true'),
@@ -31,6 +32,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'monodepth.launch.py')),
         launch_arguments={
             'model_path': LaunchConfiguration('model_path'),
+            'event_format': LaunchConfiguration('event_format'),
             'events_topic': LaunchConfiguration('events_topic'),
             'capture': 'false',
         }.items()))
@@ -42,6 +44,7 @@ def generate_launch_description():
             ComposableNode(
                 package='dv_ros2_visualization', plugin='dv_visualization_node::VisualizationNode',
                 name='visualization_node',
+                parameters=[{'event_format': LaunchConfiguration('event_format')}],
                 remappings=[('events', LaunchConfiguration('events_topic'))],
                 extra_arguments=[{'use_intra_process_comms': True}]),
         ]))

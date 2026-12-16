@@ -36,6 +36,14 @@ ParametersLoader::ParametersLoader(rclcpp::Node &node) : node_(node) {
 	node_.declare_parameter("contrastThresholdOn", params_.contrastThresholdOn);
 	node_.declare_parameter("contrastThresholdOff", params_.contrastThresholdOff);
 
+	rcl_interfaces::msg::ParameterDescriptor timeoutDescriptor;
+	timeoutDescriptor.read_only = true;
+	timeoutDescriptor.description = "Live DVXplorerM MIPI transfer timeout in microseconds (positive integer)";
+	params_.mipiTimeoutUs = node_.declare_parameter<int64_t>("mipiTimeoutUs", params_.mipiTimeoutUs, timeoutDescriptor);
+	if (params_.mipiTimeoutUs <= 0) {
+		throw std::invalid_argument("mipiTimeoutUs must be positive");
+	}
+
 	node_.declare_parameter("accelerometerBias", std::vector<double>{});
 	node_.declare_parameter("gyroscopeBias", std::vector<double>{});
 
