@@ -1,0 +1,4 @@
+# MCAP-native chunk compression keeps message indexes available to readers.
+compression: "Zstd"
+compressionLevel: "Fastest"
+chunkSize: 1048576

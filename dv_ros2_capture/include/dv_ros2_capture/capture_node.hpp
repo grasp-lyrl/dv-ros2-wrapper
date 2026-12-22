@@ -11,26 +11,26 @@
 
 #include <dv_ros2_messaging/messaging.hpp>
 
-#include "parameters_loader.hpp"
-
-#include <condition_variable>
-
-#include <opencv2/core.hpp>
-
-#include <rclcpp/rclcpp.hpp>
-
-#include <geometry_msgs/msg/transform_stamped.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
-#include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/imu.hpp>
-#include <sensor_msgs/srv/set_camera_info.hpp>
-#include <tf2_msgs/msg/tf_message.hpp>
-
 #include <dv_ros2_capture/msg/camera_discovery.hpp>
 #include <dv_ros2_capture/srv/set_imu_biases.hpp>
 #include <dv_ros2_capture/srv/set_imu_info.hpp>
 #include <dv_ros2_capture/srv/synchronize_camera.hpp>
 
+#include "event_undistortion.hpp"
+#include "parameters_loader.hpp"
+
+#include <opencv2/core.hpp>
+
+#include <condition_variable>
+#include <functional>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/srv/set_camera_info.hpp>
+#include <string_view>
+#include <tf2_msgs/msg/tf_message.hpp>
 #include <thread>
 
 namespace dv_capture_node {
@@ -91,6 +91,7 @@ private:
 
 	// Declare the Reader to read from the device or from a recording.
 	std::unique_ptr<dv::io::InputBase> mReader;
+	rclcpp::TimerBase::SharedPtr mQueueDiagnosticsTimer;
 
 	// Parameters read from the configuration file. Set to true the type of data that needs to be streamed.
 	dv_ros2_node::Params mParams;
@@ -98,7 +99,7 @@ private:
 	// Camera info message buffer
 	dv_ros2_msgs::CameraInfoMessage mCameraInfoMsg;
 	dv_ros2_msgs::CameraInfoMessage mRawCameraInfoMsg;
-	cv::Mat mUndistortMap;
+	std::shared_ptr<const PixelRemap> mUndistortMap;
 	std::unique_ptr<std::thread> mCameraInfoThread = nullptr;
 
 	// threads related
@@ -112,7 +113,8 @@ private:
 	std::condition_variable mTick;
 	uint64_t mGeneration = 0;
 	int64_t mCutoff = 0;
-	bool waitForTick(uint64_t &seen, int64_t &timestamp);
+	std::function<void(std::string_view)> mWaitForStream;
+	bool waitForTick(std::string_view stream, uint64_t &seen, int64_t &timestamp);
 	std::thread mSyncThread;
 	std::unique_ptr<std::thread> mDiscoveryThread = nullptr;
 	std::recursive_mutex mReaderMutex;
@@ -131,7 +133,8 @@ private:
 	Eigen::Vector3f mAccBiases  = Eigen::Vector3f::Zero();
 	Eigen::Vector3f mGyroBiases = Eigen::Vector3f::Zero();
 	rclcpp::Time startupTime;
-	std::atomic<int64_t> mCurrentSeek;
+	std::atomic<int64_t> mCurrentSeek{-1};
+	void advanceSeek(int64_t timestamp);
 	std::optional<TransformsMessage> mImuToCamTransforms = std::nullopt;
 	dv::kinematics::Transformationf mImuToCamTransform
 		= dv::kinematics::Transformationf(0, Eigen::Vector3f::Zero(), Eigen::Quaternion<float>::Identity());
@@ -180,10 +183,7 @@ private:
 	 */
 	void updateEventUndistortionParams();
 
-	/**
-	 * Undistort event coordinates using the stored lookup table.
-	 */
-	[[nodiscard]] dv::EventStore undistortEvents(const dv::EventStore &events);
+	void updateImuTransform(const dv::kinematics::Transformationf &transform);
 
 	/**
 	 * Convert the imu message frame into the camera frame if the transformation exists.

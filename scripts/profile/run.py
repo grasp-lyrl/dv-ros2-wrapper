@@ -12,7 +12,6 @@ import time
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
 MODES = ('idle', 'intra', 'events', 'imu', 'estimate', 'dds', 'standalone', 'record', 'zstd')
 
 
@@ -46,6 +45,13 @@ def summarize(path, start, stop):
     rows = data[(data['arrival'] >= start) & (data['arrival'] < stop)]
     duration = (stop - start) / 1e6
     result = {}
+    # Retain startup anomalies that a steady-state CPU window would hide.
+    # A separate subscriber can miss startup entirely during DDS discovery.
+    startup = data[(data['arrival'] < start) & (data['imu'] == 1)]['first']
+    if len(startup):
+        dt = np.diff(startup)
+        result['warmup_imu'] = dict(samples=len(startup), repeated=int(np.count_nonzero(dt == 0)),
+                                    regressions=int(np.count_nonzero(dt < 0)))
     for name, stream in [('events', rows[rows['imu'] == 0]), ('imu', rows[rows['imu'] == 1])]:
         if not len(stream):
             continue
@@ -64,6 +70,9 @@ def summarize(path, start, stop):
         if name == 'imu' and len(dt):
             metrics['interval_std_us'] = float(np.std(dt))
             series['interval'] = dt
+            gaps = series['callback_gap']
+            metrics['callback_gap_p999_us'] = float(np.percentile(gaps, 99.9))
+            metrics['callback_gaps_over_4ms'] = int(np.count_nonzero(gaps > 4000))
         for key, values in series.items():
             if len(values):
                 metrics[key + '_us'] = np.percentile(values, [0, 50, 95, 99, 100]).tolist()
@@ -81,6 +90,13 @@ def measure(args, run, mode, period):
     params = ['--ros-args', '--params-file', str(config), '-p', f'timeIncrement:={period}']
     if args.mipi_timeout_us is not None:
         params.extend(['-p', f'mipiTimeoutUs:={args.mipi_timeout_us}'])
+    if args.queue_notifications:
+        params.extend(['-p', 'useQueueNotifications:=true'])
+    if args.low_latency_imu is not None:
+        params.extend(['-p', f'lowLatencyImu:={str(args.low_latency_imu).lower()}'])
+    if args.imu_rate_hz is not None:
+        for sensor in ('Accel', 'Gyro'):
+            params.extend(['-p', f'imu{sensor}DataRate:={args.imu_rate_hz}Hz'])
     if args.aedat4:
         params.extend(['-p', f'aedat4FilePath:={args.aedat4.resolve()}', '-p', 'imu:=false'])
     if mode == 'estimate':
@@ -108,7 +124,7 @@ def measure(args, run, mode, period):
         if mode in ('dds', 'standalone'):
             start('subscriber', [args.probe, '-', 'both', samples], 'READY')
         if mode in ('record', 'zstd'):
-            extra = ['--storage-config-file', HERE / 'zstd.yaml'] if mode == 'zstd' else []
+            extra = ['--storage-config-file', config.with_name('mcap_zstd.yaml')] if mode == 'zstd' else []
             if args.qos:
                 extra.extend(['--qos-profile-overrides-path', args.qos])
             start('recorder', ['ros2', 'bag', 'record', '-s', 'mcap', '-o', folder / 'bag',
@@ -136,9 +152,27 @@ def measure(args, run, mode, period):
     result = dict(run=run, mode=mode, period_us=period, seconds=seconds, start_us=start_us, stop_us=stop_us)
     if args.usb_urbnum:
         result['usb_requests_s'] = urbs / seconds
-    verified = re.search(r'MIPI timeout verified at (\d+) us', (folder / 'driver.log').read_text())
+    log = (folder / 'driver.log').read_text()
+    verified = re.search(r'MIPI timeout verified at (\d+) us', log)
     if verified:
         result['mipi_timeout_us'] = int(verified.group(1))
+        if 'IMU uses USB report times mapped to the camera clock' in log:
+            result['imu_time_source'] = 'usb_report'
+        elif 'Estimating repeated IMU times' in log:
+            result['imu_time_source'] = 'interpolated'
+        else:
+            result['imu_time_source'] = 'event_frame'
+    result['queue_notifications'] = 'Using live camera queue notifications' in log
+    result['low_latency_imu'] = 'Immediate Micro IMU delivery enabled' in log
+    if args.low_latency_imu is not None and result['low_latency_imu'] != args.low_latency_imu:
+        raise RuntimeError(f'IMU delivery mode not verified, see {folder}/driver.log')
+    if args.imu_rate_hz is not None:
+        for sensor in ('Accel', 'Gyro'):
+            if not re.search(rf'imu{sensor}DataRate:\s*{args.imu_rate_hz}Hz\b', log):
+                raise RuntimeError(f'IMU {sensor} rate override missing, see {folder}/driver.log')
+        result['requested_imu_rate_hz'] = args.imu_rate_hz
+    if args.queue_notifications and not result['queue_notifications']:
+        raise RuntimeError(f'Queue notifications not active, see {folder}/driver.log')
     if args.mipi_timeout_us is not None and result.get('mipi_timeout_us') != args.mipi_timeout_us:
         raise RuntimeError(f'MIPI override not verified, see {folder}/driver.log')
     for key, proc in processes.items():
@@ -153,6 +187,8 @@ def measure(args, run, mode, period):
             print(f'WARNING: check {folder}/recorder.log for lost messages', flush=True)
         info = yaml.safe_load((folder / 'bag/metadata.yaml').read_text())['rosbag2_bagfile_information']
         duration = info['duration']['nanoseconds'] * 1e-9
+        if duration <= 0:
+            raise RuntimeError(f'Recorder produced no timed data, see {folder}/recorder.log')
         result['bag_bytes_s'] = sum(p.stat().st_size for p in (folder / 'bag').glob('*.mcap')) / duration
         result['bag_packets_s'] = {t['topic_metadata']['name']: t['message_count'] / duration
                                     for t in info['topics_with_message_count']}
@@ -174,6 +210,11 @@ def main():
     parser.add_argument('--aedat4', type=Path, help='event-only replay file, instead of a live camera')
     parser.add_argument('--qos', type=Path, help='optional rosbag2 QoS overrides YAML')
     parser.add_argument('--mipi-timeout-us', type=int, help='override the live DVXplorerM sensor timeout')
+    parser.add_argument('--queue-notifications', action='store_true', help='wake on queued live packets')
+    parser.add_argument('--low-latency-imu', action=argparse.BooleanOptionalAction,
+                        help='override immediate IMU delivery on a live Micro')
+    parser.add_argument('--imu-rate-hz', type=int, choices=(25, 50, 100, 200, 400, 800, 1600),
+                        help='request the same rate for the live accelerometer and gyroscope')
     parser.add_argument('--usb-urbnum', type=Path, help='camera sysfs urbnum file for USB request counts')
     parser.add_argument('--periods', nargs='+', type=int, default=[1000, 2000, 4000])
     parser.add_argument('--modes', choices=MODES, nargs='+', default=['idle', 'intra', 'dds'])
@@ -183,12 +224,20 @@ def main():
     args = parser.parse_args()
     if args.mipi_timeout_us is not None and args.mipi_timeout_us <= 0:
         parser.error('MIPI timeout must be positive')
-    if args.aedat4 and (args.mipi_timeout_us is not None or args.usb_urbnum):
-        parser.error('USB and MIPI measurements require a live camera')
+    if args.aedat4 and (args.mipi_timeout_us is not None or args.usb_urbnum or args.queue_notifications
+                       or args.low_latency_imu is not None or args.imu_rate_hz is not None):
+        parser.error('USB, MIPI and delivery mode overrides require a live camera')
     if min(args.periods) <= 0 or min(args.seconds, args.repeats) <= 0 or args.warmup < 0:
         parser.error('periods, seconds and repeats must be positive, warmup nonnegative')
     if args.aedat4 and set(args.modes).intersection({'record', 'zstd', 'imu', 'estimate'}):
         parser.error('event-only replay requires idle, events, intra, dds or standalone modes')
+    for path in (args.probe, args.aedat4, args.qos, args.standalone, args.usb_urbnum):
+        if path is not None and not path.is_file():
+            parser.error(f'file does not exist: {path}')
+    # Popen searches PATH for a bare filename, even when launched from its directory.
+    args.probe = args.probe.resolve()
+    if args.standalone:
+        args.standalone = args.standalone.resolve()
     args.prefix = Path(subprocess.check_output(['ros2', 'pkg', 'prefix', 'dv_ros2_capture'], text=True).strip())
     args.out.mkdir(parents=True)
     cases = [(mode, period) for period in args.periods for mode in args.modes]

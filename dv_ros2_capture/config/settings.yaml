@@ -1,11 +1,17 @@
 /**:
   ros__parameters:
-    # ROS capture tick and dv-processing packet interval in microseconds
+    # ROS capture tick and event packet interval in microseconds.
     timeIncrement: 1000
-    # Live DVXplorerM only. Shorter sensor transfers reduce repeated raw IMU
-    # timestamps. Set to 2000 to restore the dv-processing 2.1.1 default.
+    # With the updated Micro driver, queue and publish each IMU report on
+    # arrival. Set false to batch IMU reports using timeIncrement.
+    lowLatencyImu: true
+    # Enable queue notifications for all live streams, including events.
+    useQueueNotifications: false
+    # Live DVXplorerM only. Short transfers reduce camera clock reference delay.
+    # Set to 2000 to restore the dv-processing 2.1.1 default.
     mipiTimeoutUs: 250
-    # Retain raw IMU timestamps. driver.launch.py also exposes estimate_imu_times.
+    # Legacy interpolation for older libraries. The updated fork timestamps
+    # IMU USB reports independently, so the driver skips interpolation.
     estimateRepeatedImuTimes: false
     # If true, sensor_msgs Image of the camera frames is published
     frames: false
@@ -28,7 +34,8 @@
     cameraCalibrationFilePath: ""
     # Path to the aedat4 file, if not specified the first available camera will be read
     aedat4FilePath: ""
-    # Camera to be read
+    # Live USB serial only (e.g. DXUS0031), or full recorded camera name for AEDAT4.
+    # Use dual_camera.launch.py to select two cameras without sharing bias overrides.
     cameraName: ""
     # Enable noise filtering on the event stream
     noiseFiltering: false
@@ -38,8 +45,8 @@
     waitForSync: false
     # Undistort events using the camera calibration parameters
     undistortEvents: false
-    # DVXplorer / DVXplorerM IMU (BMI160) data rate. Live cameras only — ignored
-    # when reading from an aedat4 file. The hardware delivers samples at this rate.
+    # DVXplorer / DVXplorerM IMU (BMI160) requested sensor rate, live only.
+    # The tested Micro delivered about 1000 USB reports/s at 1600 Hz.
     # Accelerometer: 12.5Hz, 25Hz, 50Hz, 100Hz, 200Hz, 400Hz, 800Hz, 1600Hz
     imuAccelDataRate: "800Hz"
     # Gyroscope:     25Hz, 50Hz, 100Hz, 200Hz, 400Hz, 800Hz, 1600Hz, 3200Hz

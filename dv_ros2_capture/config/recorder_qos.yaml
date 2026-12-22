@@ -1,10 +1,10 @@
-/events:
+/events: &capture
   history: keep_last
   depth: 1000
   reliability: reliable
   durability: volatile
-/imu:
-  history: keep_last
-  depth: 1000
-  reliability: reliable
-  durability: volatile
+/imu: *capture
+/cam0/events: *capture
+/cam0/imu: *capture
+/cam1/events: *capture
+/cam1/imu: *capture

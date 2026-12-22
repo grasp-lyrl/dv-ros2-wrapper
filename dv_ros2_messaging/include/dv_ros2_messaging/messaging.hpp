@@ -7,18 +7,18 @@
 
 #include <dv_ros2_msgs/msg/event_array.hpp>
 #include <dv_ros2_msgs/msg/packed_events.hpp>
-#include <stdexcept>
-#include <algorithm>
 #include <dv_ros2_msgs/msg/trigger.hpp>
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
+#include <builtin_interfaces/msg/time.hpp>
+#include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
-#include <sensor_msgs/image_encodings.hpp>
-
-#include <builtin_interfaces/msg/time.hpp>
+#include <stdexcept>
+#include <type_traits>
 
 namespace dv_ros2_msgs {
 
@@ -178,6 +178,8 @@ using TriggerMessage = dv_ros2_msgs::msg::Trigger;
 [[nodiscard]] inline ImuMessage toRosImuMessage(const dv::IMU &imu, int64_t offsetMicros = 0) {
 	ImuMessage imuMessage;
 	imuMessage.header.stamp = toRosTime(imu.timestamp - offsetMicros);
+	// The camera provides angular velocity and acceleration, no attitude estimate.
+	imuMessage.orientation_covariance[0] = -1.0;
 
 	constexpr float deg2rad = std::numbers::pi_v<float> / 180.0f;
 	constexpr float earthG  = 9.81007f;
@@ -228,33 +230,49 @@ void emitImuRun(std::vector<dv::IMU> &run, int64_t next, Emit emit) {
 
 using PackedEventsMessage = dv_ros2_msgs::msg::PackedEvents;
 
-// Restart at gaps that cannot be represented. Never truncate a timestamp.
-template<class Emit>
-void packEvents(const dv::EventStore &events, cv::Size resolution, Emit emit) {
+// Accept a live packet's contiguous elements as well as an EventStore. A
+// remap can discard pixels, so compute deltas only between retained events.
+template<class Emit, class Range = dv::EventStore, class Remap = std::nullptr_t>
+void packEvents(const Range &events, cv::Size resolution, Emit emit, const Remap &remap = nullptr) {
 	if (resolution.width <= 0 || resolution.height <= 0 || resolution.width > 1024 || resolution.height > 1024) {
 		throw std::invalid_argument("PackedEvents requires dimensions in [1, 1024]");
 	}
 	PackedEventsMessage msg;
-	int64_t previous = 0;
+	uint64_t previous = 0;
+	size_t capacity   = std::min<size_t>(events.size(), 4096);
 	for (const auto &event : events) {
-		if (event.x() < 0 || event.x() >= resolution.width || event.y() < 0 || event.y() >= resolution.height) {
+		auto x = static_cast<uint16_t>(event.x());
+		auto y = static_cast<uint16_t>(event.y());
+		if (x >= resolution.width || y >= resolution.height) [[unlikely]] {
 			throw std::invalid_argument("Event outside sensor bounds");
 		}
-		auto delta = event.timestamp() - previous;
-		if (msg.words.empty() || delta < 0 || delta > 2047) {
+		if constexpr (!std::is_same_v<Remap, std::nullptr_t>) {
+			if (!remap(event.x(), event.y(), x, y)) {
+				continue;
+			}
+			if (x >= resolution.width || y >= resolution.height) [[unlikely]] {
+				throw std::invalid_argument("Remapped event outside sensor bounds");
+			}
+		}
+		// Unsigned subtraction also splits at a backwards clock step.
+		const auto timestamp = static_cast<uint64_t>(event.timestamp());
+		auto delta           = timestamp - previous;
+		if (msg.words.empty() || delta > 2047) [[unlikely]] {
 			if (!msg.words.empty()) {
+				// Avoid reserving thousands of words for every isolated event.
+				capacity = std::min(capacity, msg.words.size());
 				emit(std::move(msg));
 				msg = PackedEventsMessage{};
 			}
 			msg.header.stamp = toRosTime(event.timestamp());
 			msg.width = resolution.width;
 			msg.height = resolution.height;
-			msg.words.reserve(std::min<size_t>(events.size(), 4096));
+			msg.words.reserve(capacity);
 			delta = 0;
 		}
-		msg.words.push_back(static_cast<uint32_t>(event.x()) | (static_cast<uint32_t>(event.y()) << 10)
-			| (static_cast<uint32_t>(event.polarity()) << 20) | (static_cast<uint32_t>(delta) << 21));
-		previous = event.timestamp();
+		msg.words.push_back(static_cast<uint32_t>(x) | (static_cast<uint32_t>(y) << 10)
+							| (static_cast<uint32_t>(event.polarity()) << 20) | (static_cast<uint32_t>(delta) << 21));
+		previous = timestamp;
 	}
 	if (!msg.words.empty()) {
 		emit(std::move(msg));

@@ -52,6 +52,12 @@ int main() {
 		measure(n, "pack", [&] {
 			packEvents(store, size, [](auto &&message) { consume(message); });
 		});
+		const std::vector<dv::Event> contiguous(store.begin(), store.end());
+		measure(n, "pack_contiguous", [&] {
+			packEvents(contiguous, size, [](auto &&message) {
+				consume(message);
+			});
+		});
 		measure(n, "to_event_store", [&] { consume(toEventStore(packet)); });
 		measure(n, "scan_words", [&] {
 			int64_t end = toDvTime(packet.header.stamp);

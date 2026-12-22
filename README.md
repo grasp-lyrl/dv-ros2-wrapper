@@ -43,11 +43,12 @@ From the workspace root in a shell with ROS 2 sourced, run
 source install/setup.bash
 ```
 
-The script clones `git@github.com:grasp-lyrl/dv-processing.git` into
-`src/dv-processing` with full history. It uses [commit 2e7cec0b](https://github.com/grasp-lyrl/dv-processing/commit/2e7cec0b27ebb1a07243bda251b19dc35a18c152),
-which includes the camera readout optimizations on top of iniVation 2.1.1.
-For HTTPS, set `DV_PROCESSING_REPO=https://github.com/grasp-lyrl/dv-processing.git`
-in your environment before the first run.
+The first run clones the `master` branch of `grasp-lyrl/dv-processing` into
+`src/dv-processing` with full history. For HTTPS, set
+`DV_PROCESSING_REPO=https://github.com/grasp-lyrl/dv-processing.git` before
+the first run. If the checkout already exists, the script uses its current
+revision and local edits. It prints the commit ID and never pulls or switches
+an existing checkout.
 
 The script initializes only the three public submodules. The fork's `colcon.pkg`
 selects the packaged Aeveon libraries, so you do not need credentials for the
@@ -61,11 +62,23 @@ CMake cache entries and checks that both messaging and capture selected
 grep '^dv-processing_DIR:' build/dv_ros2_{messaging,capture}/CMakeCache.txt
 ```
 
-The script reuses an existing checkout at the pinned commit and warns about
-local edits. If you have the previous patch-based checkout or another revision,
-it stops without switching branches. Preserve that checkout and use a fresh
-workspace for the fork. The camera code is header-only, so rebuild the capture
-component after editing it.
+For a reproducible build, start with a clean checkout and save its full commit
+ID. Set `DV_PROCESSING_REVISION` to that ID when building in another workspace.
+The script checks out the requested commit on a fresh clone and stops if an
+existing checkout points elsewhere.
+
+```bash
+revision="$(git -C src/dv-processing rev-parse HEAD)"
+DV_PROCESSING_REVISION="$revision" ./src/dv-ros2-wrapper/scripts/setup_dv_processing.sh
+```
+
+Rebuild the driver after updating the fork. Its camera code is header-only.
+Older versions, including `2e7cec0b`, lack independent Micro IMU timing,
+immediate delivery or queue counters. The script warns about missing features.
+At startup, look for `DVXplorerM IMU uses USB report times mapped to the camera clock`
+and check that the IMU sample count keeps increasing in a quiet scene.
+See [Micro IMU timing](dv_ros2_capture/README.md#dvxplorer-micro-imu) and
+[live diagnostics](dv_ros2_capture/README.md#checking-live-input-queues).
 
 ### Preparing sources for a custom build
 
@@ -124,13 +137,32 @@ ros2 run dv_ros2_capture capture_node --ros-args \
     -p aedat4FilePath:="$PWD/src/dv-processing/tests/io/test_files/sample_data.aedat4"
 ```
 
+## Running two live cameras
+
+After building and sourcing the workspace, start both cameras with one command.
+
+```bash
+ros2 launch dv_ros2_capture dual_camera.launch.py
+```
+
+The launch binds USB serial `DXUS0031` to `/cam0` and `DXUS0034` to `/cam1`.
+Each namespace has its own `events`, `imu` and `camera_info` topics. The two
+capture nodes share a process by default. Add `separate_processes:=true`
+for independent restarts. See the [dual-camera guide](dv_ros2_capture/README.md#two-live-cameras)
+for serial overrides, calibration, recording and clock limitations.
+
+For high event rates, add `bag:=/path/to/new_bag` to record uncompressed
+MCAP. Check `/cam0/diagnostics` and `/cam1/diagnostics` for input queue
+overwrites. These counters require the updated local dv-processing headers.
+
 ## Event stream and compatibility
 
 The capture node publishes **one** event topic, `events`, of type
 `dv_ros2_msgs/msg/PackedEvents`. This changes the type on the existing topic.
 Rebuild the workspace and migrate external subscribers before recording.
 The [capture guide](dv_ros2_capture/README.md#subscribing-to-events) includes
-C++ examples, bag conversion, and IMU timing checks.
+C++ examples, [compressed MCAP recording](dv_ros2_capture/README.md#recording-and-checking-timestamps),
+bag conversion, and IMU timing checks.
 
 ## Repository structure
 

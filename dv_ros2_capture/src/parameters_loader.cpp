@@ -4,28 +4,38 @@
 #include <fmt/format.h>
 
 #include <iostream>
+#include <limits>
 #include <string>
 
 using namespace dv_ros2_node;
 
 ParametersLoader::ParametersLoader(rclcpp::Node &node) : node_(node) {
-	node_.declare_parameter("frames", params_.frames);
-	node_.declare_parameter("events", params_.events);
-	node_.declare_parameter("imu", params_.imu);
-	node_.declare_parameter("triggers", params_.triggers);
-	node_.declare_parameter("cameraName", params_.cameraName);
-	node_.declare_parameter("timeIncrement", static_cast<int>(params_.timeIncrement));
-	node_.declare_parameter("cameraFrameName", params_.cameraFrameName);
-	node_.declare_parameter("imuFrameName", params_.imuFrameName);
-	node_.declare_parameter("transformImuToCameraFrame", params_.transformImuToCameraFrame);
-	node_.declare_parameter("unbiasedImuData", params_.unbiasedImuData);
+	// Only parameters handled by onParameterChange can be changed while streaming.
+	rcl_interfaces::msg::ParameterDescriptor startup;
+	startup.read_only = true;
+	node_.declare_parameter("frames", params_.frames, startup);
+	node_.declare_parameter("events", params_.events, startup);
+	node_.declare_parameter("imu", params_.imu, startup);
+	node_.declare_parameter("triggers", params_.triggers, startup);
+	node_.declare_parameter("cameraName", params_.cameraName, startup);
+	params_.timeIncrement = node_.declare_parameter<int64_t>("timeIncrement", params_.timeIncrement, startup);
+	params_.useQueueNotifications
+		= node_.declare_parameter<bool>("useQueueNotifications", params_.useQueueNotifications, startup);
+	params_.lowLatencyImu = node_.declare_parameter<bool>("lowLatencyImu", params_.lowLatencyImu, startup);
+	if (params_.timeIncrement <= 0 || params_.timeIncrement > std::numeric_limits<int32_t>::max()) {
+		throw std::invalid_argument("timeIncrement must be a positive 32-bit count of microseconds");
+	}
+	node_.declare_parameter("cameraFrameName", params_.cameraFrameName, startup);
+	node_.declare_parameter("imuFrameName", params_.imuFrameName, startup);
+	node_.declare_parameter("transformImuToCameraFrame", params_.transformImuToCameraFrame, startup);
+	node_.declare_parameter("unbiasedImuData", params_.unbiasedImuData, startup);
 	node_.declare_parameter("noiseFiltering", params_.noiseFiltering);
 	node_.declare_parameter("noiseBackgroundActivityTime", static_cast<int>(params_.noiseBATime));
 	node_.declare_parameter("undistortEvents", params_.undistortEvents);
-	node_.declare_parameter("cameraCalibrationFilePath", std::string(""));
-	node_.declare_parameter("aedat4FilePath", std::string(""));
-	node_.declare_parameter("syncDevices", std::vector<std::string>{});
-	node_.declare_parameter("waitForSync", params_.waitForSync);
+	node_.declare_parameter("cameraCalibrationFilePath", std::string(""), startup);
+	node_.declare_parameter("aedat4FilePath", std::string(""), startup);
+	node_.declare_parameter("syncDevices", std::vector<std::string>{}, startup);
+	node_.declare_parameter("waitForSync", params_.waitForSync, startup);
 
 	// Camera hardware settings
 	node_.declare_parameter("colorMode", params_.colorMode);
@@ -44,14 +54,14 @@ ParametersLoader::ParametersLoader(rclcpp::Node &node) : node_(node) {
 		throw std::invalid_argument("mipiTimeoutUs must be positive");
 	}
 
-	node_.declare_parameter("accelerometerBias", std::vector<double>{});
-	node_.declare_parameter("gyroscopeBias", std::vector<double>{});
+	node_.declare_parameter("accelerometerBias", std::vector<double>{}, startup);
+	node_.declare_parameter("gyroscopeBias", std::vector<double>{}, startup);
 
 	// DVXplorer/DVXplorerM IMU rate and oversampling filter settings
-	node_.declare_parameter("imuAccelDataRate", params_.imuAccelDataRate);
-	node_.declare_parameter("imuGyroDataRate", params_.imuGyroDataRate);
-	node_.declare_parameter("imuAccelFilter", params_.imuAccelFilter);
-	node_.declare_parameter("imuGyroFilter", params_.imuGyroFilter);
+	node_.declare_parameter("imuAccelDataRate", params_.imuAccelDataRate, startup);
+	node_.declare_parameter("imuGyroDataRate", params_.imuGyroDataRate, startup);
+	node_.declare_parameter("imuAccelFilter", params_.imuAccelFilter, startup);
+	node_.declare_parameter("imuGyroFilter", params_.imuGyroFilter, startup);
 
 	params_.frames = node_.get_parameter("frames").as_bool();
 	params_.events = node_.get_parameter("events").as_bool();
@@ -59,17 +69,16 @@ ParametersLoader::ParametersLoader(rclcpp::Node &node) : node_(node) {
 	params_.triggers = node_.get_parameter("triggers").as_bool();
 	params_.cameraName = node_.get_parameter("cameraName").as_string();
 
-	int timeIncrement = node_.get_parameter("timeIncrement").as_int();
-	params_.timeIncrement = static_cast<int64_t>(timeIncrement);
-
 	params_.cameraFrameName = node_.get_parameter("cameraFrameName").as_string();
 	params_.imuFrameName = node_.get_parameter("imuFrameName").as_string();
 	params_.transformImuToCameraFrame = node_.get_parameter("transformImuToCameraFrame").as_bool();
 	params_.unbiasedImuData = node_.get_parameter("unbiasedImuData").as_bool();
 	params_.noiseFiltering = node_.get_parameter("noiseFiltering").as_bool();
 
-	int noiseBATime = node_.get_parameter("noiseBackgroundActivityTime").as_int();
-	params_.noiseBATime = static_cast<int64_t>(noiseBATime);
+	params_.noiseBATime = node_.get_parameter("noiseBackgroundActivityTime").as_int();
+	if (params_.noiseBATime < 0) {
+		throw std::invalid_argument("noiseBackgroundActivityTime must be nonnegative");
+	}
 	params_.undistortEvents = node_.get_parameter("undistortEvents").as_bool();
 
 	std::string tmp = node_.get_parameter("cameraCalibrationFilePath").as_string();

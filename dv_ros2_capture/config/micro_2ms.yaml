@@ -1,0 +1,5 @@
+# Optional per-camera override for testing the Micro's standard sensor
+# transfer timeout. ROS event packets stay at 1 ms with dual_camera.yaml.
+/**:
+  ros__parameters:
+    mipiTimeoutUs: 2000

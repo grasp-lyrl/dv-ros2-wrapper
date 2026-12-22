@@ -105,6 +105,7 @@ TEST(DvRosMessagingTests, ImuTimeOffsetAndRepeatedStamps) {
 	sample.timestamp = 10;
 	for (const auto offset : {-50, 0, 20}) {
 		const auto msg = dv_ros2_msgs::toRosImuMessage(sample, offset);
+		EXPECT_EQ(msg.orientation_covariance[0], -1.);
 		EXPECT_LT(msg.header.stamp.nanosec, 1000000000u);
 		EXPECT_EQ(dv_ros2_msgs::toDvTime(msg.header.stamp), 10 - offset);
 	}
@@ -120,4 +121,61 @@ TEST(DvRosMessagingTests, ImuTimeOffsetAndRepeatedStamps) {
 		dv_ros2_msgs::emitImuRun(run, next, append);
 		EXPECT_EQ(times, (std::vector<int64_t>{10, 10, 10}));
 	}
+}
+
+TEST(DvRosMessagingTests, LivePacketMatchesStoreAcrossTimestampBoundaries) {
+	dv::EventStore store;
+	std::vector<dv::Event> raw;
+	for (int i = 0; i < 12000; ++i) {
+		const auto time = 1'700'000'000'999'999LL + i / 4 + (i > 8000 ? 2048 : 0);
+		store.emplace_back(time, i % 640, i % 480, i % 2);
+		raw.emplace_back(time, i % 640, i % 480, i % 2);
+	}
+	std::vector<dv_ros2_msgs::PackedEventsMessage> expected, actual;
+	dv_ros2_msgs::packEvents(store, {640, 480}, [&](auto &&m) {
+		expected.push_back(std::move(m));
+	});
+	dv_ros2_msgs::packEvents(raw, {640, 480}, [&](auto &&m) {
+		actual.push_back(std::move(m));
+	});
+	ASSERT_EQ(actual.size(), 2u);
+	EXPECT_EQ(actual, expected);
+	raw.front() = dv::Event(123, -1, 5, true);
+	EXPECT_THROW(dv_ros2_msgs::packEvents(raw, cv::Size(640, 480),
+					 [](auto &&) {
+					 }),
+		std::invalid_argument);
+}
+
+TEST(DvRosMessagingTests, RemapSkipsPixelsBeforeComputingDelta) {
+	const std::vector<dv::Event> raw{{100, 0, 0, true}, {200, 1, 1, false}, {1200, 0, 2, true}, {2248, 2, 3, true},
+		{2300, 0, 0, true}, {2310, 3, 2, false}, {10, 1, 1, true}};
+	auto mirror = [](int x, int y, uint16_t &outX, uint16_t &outY) {
+		outX = 3 - x;
+		outY = y;
+		return x != 0;
+	};
+	std::vector<dv_ros2_msgs::PackedEventsMessage> packets;
+	dv_ros2_msgs::packEvents(
+		raw, {4, 4},
+		[&](auto &&msg) {
+			packets.push_back(std::move(msg));
+		},
+		mirror);
+	ASSERT_EQ(packets.size(), 3u);
+	EXPECT_EQ(dv_ros2_msgs::toDvTime(packets[0].header.stamp), 200);
+	EXPECT_EQ(dv_ros2_msgs::toDvTime(packets[1].header.stamp), 2248);
+	EXPECT_EQ(dv_ros2_msgs::toDvTime(packets[2].header.stamp), 10);
+	const auto keep = dv_ros2_msgs::toEventStore(packets[1]);
+	ASSERT_EQ(keep.size(), 2u);
+	EXPECT_EQ(keep.at(0), dv::Event(2248, 1, 3, true));
+	EXPECT_EQ(keep.at(1), dv::Event(2310, 0, 2, false));
+	dv_ros2_msgs::packEvents(
+		raw, {4, 4},
+		[](auto &&) {
+			FAIL() << "Emitted an empty packet";
+		},
+		[](int, int, uint16_t &, uint16_t &) {
+			return false;
+		});
 }

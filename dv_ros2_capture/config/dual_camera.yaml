@@ -1,0 +1,15 @@
+# Live pair defaults. Put sensor-specific calibration and bias overrides in
+# separate cam0_config / cam1_config parameter files, never in this shared file.
+/**:
+  ros__parameters:
+    events: true
+    imu: true
+    frames: false
+    triggers: false
+    timeIncrement: 1000
+    lowLatencyImu: true
+    mipiTimeoutUs: 250
+    # Report raw IMU measurements in each device's own IMU frame.
+    transformImuToCameraFrame: false
+    unbiasedImuData: false
+    undistortEvents: false

@@ -4,22 +4,50 @@
 #include <dv-processing/io/camera/discovery.hpp>
 #include <dv-processing/kinematics/transformation.hpp>
 
+#include <dv_ros2_capture/queue_diagnostics.hpp>
+
 #include <fmt/chrono.h>
 #include <fmt/core.h>
+#include <opencv2/opencv.hpp>
 
 #include <chrono>
 #include <filesystem>
-#include <opencv2/opencv.hpp>
+#include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/distortion_models.hpp>
 #include <sensor_msgs/image_encodings.hpp>
-
-#include <rclcpp_components/register_node_macro.hpp>
 
 using namespace dv_capture_node;
 using namespace dv_ros2_msgs;
 using namespace std::chrono_literals;
 
 namespace {
+
+template<class Camera>
+constexpr bool independentImuTiming = requires { requires Camera::IMU_TIMED_ON_RECEIPT; };
+
+// Older versions of dv-processing only provide nonblocking reads.
+template<class Camera>
+std::function<void(std::string_view)> streamWaiter(Camera *camera) {
+	if constexpr (requires { camera->waitForStream("events", 20ms); }) {
+		return [camera](std::string_view stream) {
+			(void) camera->waitForStream(stream, 20ms);
+		};
+	}
+	return {};
+}
+
+// Older forks can timestamp each report but still hold it for a packet boundary.
+template<class Camera>
+std::function<void(std::string_view)> immediateImuWaiter(Camera *camera) {
+	if constexpr (requires {
+					  camera->setImmediateImuDelivery(true);
+					  camera->waitForStream("imu", 20ms);
+				  }) {
+		camera->setImmediateImuDelivery(true);
+		return streamWaiter(camera);
+	}
+	return {};
+}
 
 dv::io::camera::imu::BoschBMI160AccelDataRate parseAccelDataRate(const std::string &s) {
 	using R = dv::io::camera::imu::BoschBMI160AccelDataRate;
@@ -74,9 +102,6 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 	auto loadParams = dv_ros2_node::ParametersLoader(*this);
 	loadParams.printConfiguration();
 	mParams = loadParams.getParams();
-	if (mParams.timeIncrement <= 0) {
-		throw std::invalid_argument("timeIncrement must be positive");
-	}
 	rcl_interfaces::msg::ParameterDescriptor descriptor;
 	descriptor.read_only = true;
 	mEstimateImu = declare_parameter<bool>("estimateRepeatedImuTimes", false, descriptor);
@@ -84,6 +109,23 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 	mSpinThread = true;
 	if (mParams.aedat4FilePath.empty()) {
 		mReader = dv::io::camera::open(mParams.cameraName);
+		// Acquisition starts in the camera constructor. Shorten the initial
+		// parser stalls before calibration I/O or other hardware writes.
+		if (auto *micro = dynamic_cast<dv::io::camera::DVXplorerM *>(mReader.get())) {
+			micro->setTimeInterval(std::chrono::microseconds{mParams.timeIncrement});
+			if (mParams.imu && mParams.lowLatencyImu) {
+				mWaitForStream = immediateImuWaiter(micro);
+				if (mWaitForStream) {
+					RCLCPP_INFO(get_logger(), "Immediate Micro IMU delivery enabled.");
+				}
+				else {
+					RCLCPP_WARN(get_logger(), "lowLatencyImu requires updated dv-processing headers. "
+											  "Using batched IMU delivery.");
+				}
+			}
+			micro->setMIPITimeoutValue(std::chrono::microseconds{mParams.mipiTimeoutUs});
+			micro->setMIPITimeoutEnable(true);
+		}
 	}
 	else {
 		mReader = std::make_unique<dv::io::MonoCameraRecording>(mParams.aedat4FilePath, mParams.cameraName);
@@ -111,7 +153,20 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 	}
 
 	if (mParams.imu) {
-		if (mEstimateImu && !dynamic_cast<dv::io::camera::DVXplorerM *>(mReader.get())) {
+		if (dynamic_cast<dv::io::camera::DVXplorerM *>(mReader.get())) {
+			if constexpr (independentImuTiming<dv::io::camera::DVXplorerM>) {
+				RCLCPP_INFO(get_logger(), "DVXplorerM IMU uses USB report times mapped to the camera clock.");
+				if (mEstimateImu) {
+					RCLCPP_WARN(get_logger(), "Ignoring estimateRepeatedImuTimes with independent IMU timing.");
+					mEstimateImu = false;
+				}
+			}
+			else {
+				RCLCPP_WARN(get_logger(), "This dv-processing build ties IMU delivery to event frames. "
+										  "Rebuild with the updated fork for reliable IMU delivery in quiet scenes.");
+			}
+		}
+		else if (mEstimateImu) {
 			throw std::invalid_argument("estimateRepeatedImuTimes requires a live DVXplorer Micro");
 		}
 		mImuPublisher = this->create_publisher<ImuMessage>("imu", 1000);
@@ -157,36 +212,11 @@ CaptureNode::CaptureNode(const rclcpp::NodeOptions &options) :
 		const std::string cameraName = mReader->getCameraName();
 		auto cameraCalibration       = mCalibration.getCameraCalibrationByName(cameraName);
 		if (const auto &imuCalib = mCalibration.getImuCalibrationByName(cameraName); imuCalib.has_value()) {
-			mTransformPublisher = this->create_publisher<TransformsMessage>("/tf", 100);
-			mImuTimeOffset      = imuCalib->timeOffsetMicros;
-
-			TransformMessage msg;
-			msg.header.frame_id = mParams.imuFrameName;
-			msg.child_frame_id  = mParams.cameraFrameName;
-
-			mImuToCamTransform = dv::kinematics::Transformationf(0, imuCalib->transformationToC0.getTransform());
-
-			mAccBiases.x() = imuCalib->accOffsetAvg.x;
-			mAccBiases.y() = imuCalib->accOffsetAvg.y;
-			mAccBiases.z() = imuCalib->accOffsetAvg.z;
-
-			mGyroBiases.x() = imuCalib->omegaOffsetAvg.x;
-			mGyroBiases.y() = imuCalib->omegaOffsetAvg.y;
-			mGyroBiases.z() = imuCalib->omegaOffsetAvg.z;
-
-			const auto translation      = mImuToCamTransform.getTranslation<Eigen::Vector3d>();
-			msg.transform.translation.x = translation.x();
-			msg.transform.translation.y = translation.y();
-			msg.transform.translation.z = translation.z();
-
-			const auto rotation      = mImuToCamTransform.getQuaternion();
-			msg.transform.rotation.x = rotation.x();
-			msg.transform.rotation.y = rotation.y();
-			msg.transform.rotation.z = rotation.z();
-			msg.transform.rotation.w = rotation.w();
-
-			mImuToCamTransforms = TransformsMessage();
-			mImuToCamTransforms->transforms.push_back(msg);
+			mImuTimeOffset = imuCalib->timeOffsetMicros;
+			updateImuTransform(imuCalib->transformationToC0);
+			mAccBiases = Eigen::Vector3f(imuCalib->accOffsetAvg.x, imuCalib->accOffsetAvg.y, imuCalib->accOffsetAvg.z);
+			mGyroBiases
+				= Eigen::Vector3f(imuCalib->omegaOffsetAvg.x, imuCalib->omegaOffsetAvg.y, imuCalib->omegaOffsetAvg.z);
 		}
 		if (cameraCalibration.has_value()) {
 			populateInfoMsg(cameraCalibration->getCameraGeometry());
@@ -296,7 +326,7 @@ void CaptureNode::populateInfoMsg(const dv::camera::CameraGeometry &cameraGeomet
 void CaptureNode::updateEventUndistortionParams() {
 	std::lock_guard lock(mFilterMutex);
 	mCameraInfoMsg = mRawCameraInfoMsg;
-	mUndistortMap.release();
+	mUndistortMap.reset();
 
 	if (!mParams.undistortEvents) {
 		return;
@@ -323,31 +353,14 @@ void CaptureNode::updateEventUndistortionParams() {
 		distCoeffs.at<double>(0, index) = mRawCameraInfoMsg.d[static_cast<size_t>(index)];
 	}
 
-	std::vector<cv::Point2f> pixels;
-	pixels.reserve(static_cast<size_t>(width) * static_cast<size_t>(height));
-	for (int y = 0; y < height; ++y) {
-		for (int x = 0; x < width; ++x) {
-			pixels.emplace_back(static_cast<float>(x), static_cast<float>(y));
-		}
+	const cv::Size size(width, height);
+	if (mParams.events && mReader->getEventResolution() != size) {
+		throw std::invalid_argument("Calibration resolution does not match the event stream");
 	}
-
-	const cv::Mat pixelsMat(pixels);
-	cv::Mat undistortedPixels;
-	cv::Mat Knew;
-	const cv::Mat identity = cv::Mat::eye(3, 3, CV_64F);
-	const bool isFisheye = (mRawCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::EQUIDISTANT);
-
-	if (isFisheye) {
-		cv::fisheye::estimateNewCameraMatrixForUndistortRectify(
-			Kdist, distCoeffs, cv::Size(width, height), identity, Knew, 0.0);
-		cv::fisheye::undistortPoints(pixelsMat, undistortedPixels, Kdist, distCoeffs, identity, Knew);
-	}
-	else {
-		Knew = cv::getOptimalNewCameraMatrix(Kdist, distCoeffs, cv::Size(width, height), 0.0);
-		cv::undistortPoints(pixelsMat, undistortedPixels, Kdist, distCoeffs, cv::noArray(), Knew);
-	}
-
-	mUndistortMap = undistortedPixels.reshape(2, height);
+	auto map = buildUndistortionMap(
+		Kdist, distCoeffs, size, mRawCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::EQUIDISTANT);
+	mUndistortMap    = std::make_shared<PixelRemap>(std::move(map.remap));
+	const auto &Knew = map.newCameraMatrix;
 
 	const double fxNew = Knew.at<double>(0, 0);
 	const double fyNew = Knew.at<double>(1, 1);
@@ -361,49 +374,37 @@ void CaptureNode::updateEventUndistortionParams() {
 	mCameraInfoMsg.p                = {fxNew, 0.0, cxNew, 0.0, 0.0, fyNew, cyNew, 0.0, 0.0, 0.0, 1.0, 0.0};
 }
 
-dv::EventStore CaptureNode::undistortEvents(const dv::EventStore &events) {
-	if (mUndistortMap.empty()) {
-		return events;
+void CaptureNode::advanceSeek(const int64_t timestamp) {
+	// Different streams can finish the same tick out of order.
+	auto latest = mCurrentSeek.load(std::memory_order_relaxed);
+	while (timestamp > latest && !mCurrentSeek.compare_exchange_weak(latest, timestamp, std::memory_order_relaxed)) {
 	}
-
-	const int width  = mUndistortMap.cols;
-	const int height = mUndistortMap.rows;
-
-	auto packet = std::make_shared<dv::EventPacket>();
-	packet->elements.reserve(events.size());
-
-	for (const auto &event : events) {
-		const auto &uv = mUndistortMap.at<cv::Vec2f>(event.y(), event.x());
-		const auto ux  = static_cast<int16_t>(std::round(uv[0]));
-		const auto uy  = static_cast<int16_t>(std::round(uv[1]));
-
-		if (ux < 0 || ux >= width || uy < 0 || uy >= height) {
-			continue;
-		}
-
-		packet->elements.emplace_back(event.timestamp(), ux, uy, event.polarity());
-	}
-
-	return dv::EventStore(std::const_pointer_cast<const dv::EventPacket>(packet));
 }
 
 void CaptureNode::setCameraInfo(
 	const std::shared_ptr<sensor_msgs::srv::SetCameraInfo::Request> req,
 	std::shared_ptr<sensor_msgs::srv::SetCameraInfo::Response> rsp) {
 	std::lock_guard lock(mFilterMutex);
-	// Set camera info is usually called from a camera calibration pipeline, like the ros camera calibration.
-	mCameraInfoMsg = req->camera_info;
-	mRawCameraInfoMsg = mCameraInfoMsg;
-	updateEventUndistortionParams();
-
+	const auto previousInfo = mCameraInfoMsg;
+	const auto previousRaw  = mRawCameraInfoMsg;
+	const auto previousMap  = mUndistortMap;
 	try {
-		auto calibPath     = saveCalibration();
-		rsp->success        = true;
-		rsp->status_message = fmt::format("Calibration stored successfully in {0}.", calibPath);
+		const auto &info = req->camera_info;
+		if (info.width != previousRaw.width || info.height != previousRaw.height) {
+			throw std::invalid_argument("Calibration resolution does not match the sensor");
+		}
+		mRawCameraInfoMsg = info;
+		updateEventUndistortionParams();
+		const auto calibPath = saveCalibration();
+		rsp->success         = true;
+		rsp->status_message  = fmt::format("Calibration stored successfully in {}.", calibPath);
 	}
 	catch (const std::exception &e) {
+		mRawCameraInfoMsg   = previousRaw;
+		mCameraInfoMsg      = previousInfo;
+		mUndistortMap       = previousMap;
 		rsp->success        = false;
-		rsp->status_message = fmt::format("Error storing camera calibration.");
+		rsp->status_message = e.what();
 	}
 }
 
@@ -420,6 +421,8 @@ void CaptureNode::setImuBiases(
 	}
 
 	RCLCPP_INFO(this->get_logger(), "Setting IMU biases...");
+	const auto previousAcc  = mAccBiases;
+	const auto previousGyro = mGyroBiases;
 	mAccBiases  = Eigen::Vector3f(req->acc_biases.x, req->acc_biases.y, req->acc_biases.z);
 	mGyroBiases = Eigen::Vector3f(req->gyro_biases.x, req->gyro_biases.y, req->gyro_biases.z);
 
@@ -432,7 +435,9 @@ void CaptureNode::setImuBiases(
 	}
 	catch (const std::exception &e) {
 		rsp->success        = false;
-		rsp->status_message = "Error storing Imu biases calibration.";
+		mAccBiases          = previousAcc;
+		mGyroBiases         = previousGyro;
+		rsp->status_message = e.what();
 	}
 }
 
@@ -456,41 +461,63 @@ void CaptureNode::synchronizeCamera(
 		rsp->camera_name = liveCapture->getCameraName();
 		rsp->success     = true;
 		mSynchronized    = true;
+		mTick.notify_all();
 	}
 	else {
 		RCLCPP_WARN(this->get_logger(), "Received synchronization request on a master camera, please check synchronization cable!");
 	}
 }
 
-void CaptureNode::setImuInfo(
-	const std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Request> req,
-	std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Response> rsp) {
-	std::lock_guard imuLock(mImuMutex);
-	mImuTimeOffset = req->imu_info.time_offset_micros;
-	geometry_msgs::msg::TransformStamped stampedTransform;
-	stampedTransform.transform         = req->imu_info.t_sc;
-	stampedTransform.header.frame_id   = mParams.imuFrameName;
-	stampedTransform.child_frame_id    = mParams.cameraFrameName;
+void CaptureNode::updateImuTransform(const dv::kinematics::Transformationf &transform) {
+	// T_camera_imu maps IMU points into the parent camera frame.
+	mImuToCamTransform = transform;
+	TransformMessage msg;
+	msg.header.frame_id         = mParams.cameraFrameName;
+	msg.child_frame_id          = mParams.imuFrameName;
+	const auto t                = transform.getTranslation<Eigen::Vector3d>();
+	msg.transform.translation.x = t.x();
+	msg.transform.translation.y = t.y();
+	msg.transform.translation.z = t.z();
+	const auto q                = transform.getQuaternion();
+	msg.transform.rotation.x    = q.x();
+	msg.transform.rotation.y    = q.y();
+	msg.transform.rotation.z    = q.z();
+	msg.transform.rotation.w    = q.w();
 	if (!mImuToCamTransforms) {
 		mTransformPublisher = create_publisher<TransformsMessage>("/tf", 100);
 		mImuToCamTransforms.emplace();
 	}
-	mImuToCamTransforms->transforms.assign(1, stampedTransform);
+	mImuToCamTransforms->transforms.assign(1, msg);
+}
 
-	Eigen::Quaternion<float> q(static_cast<float>(stampedTransform.transform.rotation.w),
-		static_cast<float>(stampedTransform.transform.rotation.x),
-		static_cast<float>(stampedTransform.transform.rotation.y),
-		static_cast<float>(stampedTransform.transform.rotation.z));
-	mImuToCamTransform = dv::kinematics::Transformationf(0, Eigen::Vector3f::Zero(), q);
-
+void CaptureNode::setImuInfo(const std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Request> req,
+	std::shared_ptr<dv_ros2_capture::srv::SetImuInfo::Response> rsp) {
+	const auto &rotation    = req->imu_info.t_sc.rotation;
+	const auto &translation = req->imu_info.t_sc.translation;
+	const Eigen::Quaternionf q(rotation.w, rotation.x, rotation.y, rotation.z);
+	const Eigen::Vector3f t(translation.x, translation.y, translation.z);
+	if (!t.allFinite() || !std::isfinite(q.squaredNorm()) || q.squaredNorm() < 1e-12f) {
+		rsp->success        = false;
+		rsp->status_message = "Invalid IMU translation or quaternion.";
+		return;
+	}
+	std::lock_guard imuLock(mImuMutex);
+	const auto previousOffset    = mImuTimeOffset;
+	const auto previousTransform = mImuToCamTransform;
+	const auto previousTf        = mImuToCamTransforms;
 	try {
-		auto calibPath     = saveCalibration();
-		rsp->success        = true;
-		rsp->status_message = fmt::format("Calibration stored successfully in {0}.", calibPath);
+		mImuTimeOffset = req->imu_info.time_offset_micros;
+		updateImuTransform(dv::kinematics::Transformationf(0, t, q.normalized()));
+		const auto calibPath = saveCalibration();
+		rsp->success         = true;
+		rsp->status_message  = fmt::format("Calibration stored successfully in {}.", calibPath);
 	}
 	catch (const std::exception &e) {
+		mImuTimeOffset      = previousOffset;
+		mImuToCamTransform  = previousTransform;
+		mImuToCamTransforms = previousTf;
 		rsp->success        = false;
-		rsp->status_message = fmt::format("Error storing camera calibration.");
+		rsp->status_message = e.what();
 	}
 }
 
@@ -514,14 +541,21 @@ void CaptureNode::generateActiveCalibrationFile() {
 }
 
 fs::path CaptureNode::saveCalibration() {
-	auto date = fmt::format("{:%Y_%m_%d_%H_%M_%S}", dv::toTimePoint(dv::now()));
+	const auto now = dv::now();
+	auto date      = fmt::format("{:%Y_%m_%d_%H_%M_%S}_{:06}", dv::toTimePoint(now), now % 1'000'000);
 	const std::string calibrationFileName
 		= fmt::format("calibration_camera_{0}_{1}.json", mReader->getCameraName(), date);
 	const fs::path calibPath = getCameraCalibrationDirectory() / calibrationFileName;
-	updateCalibrationSet();
-	mCalibration.writeToFile(calibPath);
-
-	fs::copy_file(calibPath, getActiveCalibrationPath(), fs::copy_options::overwrite_existing);
+	auto previous            = mCalibration;
+	try {
+		updateCalibrationSet();
+		mCalibration.writeToFile(calibPath);
+		fs::copy_file(calibPath, getActiveCalibrationPath(), fs::copy_options::overwrite_existing);
+	}
+	catch (...) {
+		mCalibration = std::move(previous);
+		throw;
+	}
 	return calibPath;
 }
 
@@ -537,24 +571,22 @@ void CaptureNode::updateCalibrationSet() {
 	else {
 		calib.name = cameraName;
 	}
-	calib.resolution = cv::Size(static_cast<int>(mCameraInfoMsg.width), static_cast<int>(mCameraInfoMsg.height));
+	calib.resolution = cv::Size(static_cast<int>(mRawCameraInfoMsg.width), static_cast<int>(mRawCameraInfoMsg.height));
 	calib.distortion.clear();
-	calib.distortion.assign(mCameraInfoMsg.d.begin(), mCameraInfoMsg.d.end());
-	if (mCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::PLUMB_BOB) {
+	calib.distortion.assign(mRawCameraInfoMsg.d.begin(), mRawCameraInfoMsg.d.end());
+	if (mRawCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::PLUMB_BOB) {
 		calib.distortionModel = dv::camera::DistortionModel::RADIAL_TANGENTIAL;
 	}
-	else if (mCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::EQUIDISTANT) {
+	else if (mRawCameraInfoMsg.distortion_model == sensor_msgs::distortion_models::EQUIDISTANT) {
 		calib.distortionModel = dv::camera::DistortionModel::EQUIDISTANT;
 	}
 	else {
-		throw dv::exceptions::InvalidArgument<std::string>(
-			"Unknown camera model.", mCameraInfoMsg.distortion_model);
+		throw dv::exceptions::InvalidArgument<std::string>("Unknown camera model.", mRawCameraInfoMsg.distortion_model);
 	}
-	calib.focalLength = cv::Point2f(static_cast<float>(mCameraInfoMsg.k[0]), static_cast<float>(mCameraInfoMsg.k[4]));
+	calib.focalLength
+		= cv::Point2f(static_cast<float>(mRawCameraInfoMsg.k[0]), static_cast<float>(mRawCameraInfoMsg.k[4]));
 	calib.principalPoint
-		= cv::Point2f(static_cast<float>(mCameraInfoMsg.k[2]), static_cast<float>(mCameraInfoMsg.k[5]));
-
-	calib.transformationToC0 = dv::kinematics::Transformationf{};
+		= cv::Point2f(static_cast<float>(mRawCameraInfoMsg.k[2]), static_cast<float>(mRawCameraInfoMsg.k[5]));
 
 	if (calibrationExists) {
 		mCalibration.updateCameraCalibration(calib);
@@ -574,24 +606,14 @@ void CaptureNode::updateCalibrationSet() {
 	}
 	bool imuHasValues = false;
 	if ((mImuToCamTransforms.has_value() && !mImuToCamTransforms->transforms.empty())) {
-		const Eigen::Matrix4f mat         = mImuToCamTransform.getTransform().transpose();
-		imuCalibration.transformationToC0 = dv::kinematics::Transformationf{0, mat};
+		imuCalibration.transformationToC0 = mImuToCamTransform;
 		imuHasValues                      = true;
 	}
 
-	if (!mAccBiases.isZero()) {
-		imuCalibration.accOffsetAvg.x = mAccBiases.x();
-		imuCalibration.accOffsetAvg.y = mAccBiases.y();
-		imuCalibration.accOffsetAvg.z = mAccBiases.z();
-		imuHasValues                  = true;
-	}
-
-	if (!mGyroBiases.isZero()) {
-		imuCalibration.omegaOffsetAvg.x = mGyroBiases.x();
-		imuCalibration.omegaOffsetAvg.y = mGyroBiases.y();
-		imuCalibration.omegaOffsetAvg.z = mGyroBiases.z();
-		imuHasValues                    = true;
-	}
+	// Zero is also a valid update when clearing an earlier bias.
+	imuCalibration.accOffsetAvg   = cv::Point3f(mAccBiases.x(), mAccBiases.y(), mAccBiases.z());
+	imuCalibration.omegaOffsetAvg = cv::Point3f(mGyroBiases.x(), mGyroBiases.y(), mGyroBiases.z());
+	imuHasValues                  = imuHasValues || !mAccBiases.isZero() || !mGyroBiases.isZero();
 
 	// dv-processing defaults to -1. Explicitly save zero even for a new calibration.
 	imuCalibration.timeOffsetMicros = mImuTimeOffset;
@@ -611,6 +633,13 @@ void CaptureNode::startCapture() {
 	auto *liveCapture = dynamic_cast<dv::io::camera::CameraInputBase *>(mReader.get());
 	// If the pointer is valid - the reader is handling a live camera
 	if (liveCapture) {
+		mQueueDiagnosticsTimer = startQueueDiagnostics(*this, *liveCapture, mParams, mSpinThread);
+		if (mParams.useQueueNotifications) {
+			mWaitForStream = streamWaiter(liveCapture);
+			if (!mWaitForStream) {
+				throw std::invalid_argument("useQueueNotifications requires dv-processing with waitForStream support");
+			}
+		}
 		mSynchronized = false;
 		mSyncThread   = std::thread(&CaptureNode::synchronizationThread, this);
 	}
@@ -642,10 +671,16 @@ void CaptureNode::startCapture() {
 	if (mParams.events || mParams.frames) {
 		mCameraInfoThread = std::make_unique<std::thread>([this] {
 			while (mSpinThread.load(std::memory_order_relaxed)) {
-				const auto currentTime = dv_ros2_msgs::toRosTime(mCurrentSeek);
+				const auto seek = mCurrentSeek.load(std::memory_order_relaxed);
+				if (seek < 0) {
+					std::this_thread::sleep_for(40ms);
+					continue;
+				}
+				const auto currentTime = dv_ros2_msgs::toRosTime(seek);
 				if (mCameraInfoPublisher->get_subscription_count() > 0) {
 					std::lock_guard lock(mFilterMutex);
 					mCameraInfoMsg.header.stamp = currentTime;
+					mCameraInfoMsg.header.frame_id = mParams.cameraFrameName;
 					mCameraInfoPublisher->publish(mCameraInfoMsg);
 				}
 				std::unique_lock imuLock(mImuMutex);
@@ -681,7 +716,16 @@ void CaptureNode::updateNoiseFilter(const bool enable, const int64_t backgroundA
 
 // Consumers drain all sensor data through the latest cutoff. A slow
 // publisher can skip redundant wakeups without skipping sensor packets.
-bool CaptureNode::waitForTick(uint64_t &seen, int64_t &timestamp) {
+bool CaptureNode::waitForTick(std::string_view stream, uint64_t &seen, int64_t &timestamp) {
+	if (mWaitForStream && (mParams.useQueueNotifications || stream == "imu") && mSynchronized) {
+		if (!mSpinThread) {
+			return false;
+		}
+		// On timeout, also give IMU interpolation a chance to flush a pending run.
+		mWaitForStream(stream);
+		timestamp = std::numeric_limits<int64_t>::max();
+		return mSpinThread;
+	}
 	std::unique_lock lock(mTickMutex);
 	mTick.wait(lock, [&] { return seen != mGeneration || !mSpinThread; });
 	if (seen == mGeneration) {
@@ -695,6 +739,10 @@ bool CaptureNode::waitForTick(uint64_t &seen, int64_t &timestamp) {
 void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 	RCLCPP_INFO(this->get_logger(), "Spinning clock.");
 
+	// An immediate IMU queue leaves the event, frame and trigger ticks intact.
+	const bool allStreamsNotify
+		= mWaitForStream
+		  && (mParams.useQueueNotifications || (!mParams.events && !mParams.frames && !mParams.triggers));
 	const auto period = std::chrono::microseconds(timeIncrement);
 	auto deadline = std::chrono::steady_clock::now();
 	if (start == -1) {
@@ -702,6 +750,9 @@ void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 		end           = std::numeric_limits<int64_t>::max();
 		timeIncrement = 0;
 		RCLCPP_INFO(this->get_logger(), "Reading from camera [%s]...", mReader->getCameraName().c_str());
+		if (mParams.useQueueNotifications) {
+			RCLCPP_INFO(get_logger(), "Using live camera queue notifications.");
+		}
 	}
 
 	while (mSpinThread) {
@@ -712,6 +763,16 @@ void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 				++mGeneration;
 			}
 			mTick.notify_all();
+			if (allStreamsNotify) {
+				// Once synchronized, the queues wake publishers directly.
+				std::unique_lock lock(mTickMutex);
+				while (mSpinThread && rclcpp::ok() && mReader->isRunning()) {
+					mTick.wait_for(lock, 20ms, [this] {
+						return !mSpinThread;
+					});
+				}
+				break;
+			}
 			if (start >= end) {
 				break;
 			}
@@ -736,6 +797,9 @@ void CaptureNode::clock(int64_t start, int64_t end, int64_t timeIncrement) {
 }
 
 void CaptureNode::stop() {
+	if (!mClock.joinable()) {
+		return;
+	}
 	RCLCPP_INFO(this->get_logger(), "Stopping the capture node.");
 
 	{
@@ -774,18 +838,19 @@ void CaptureNode::framePublisher() {
 
 	uint64_t seen = 0;
 	int64_t timestamp;
-	while (waitForTick(seen, timestamp)) {
+	while (waitForTick("frames", seen, timestamp)) {
 		if (!frame.has_value()) {
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			frame = mReader->getNextFrame();
 		}
 		while (frame.has_value() && timestamp >= frame->timestamp) {
 			if (mFramePublisher->get_subscription_count() > 0) {
-				mFramePublisher->publish(
-					std::make_unique<ImageMessage>(dv_ros2_msgs::frameToRosImageMessage(*frame)));
+				auto msg             = std::make_unique<ImageMessage>(dv_ros2_msgs::frameToRosImageMessage(*frame));
+				msg->header.frame_id = mParams.cameraFrameName;
+				mFramePublisher->publish(std::move(msg));
 			}
 
-			mCurrentSeek = frame->timestamp;
+			advanceSeek(frame->timestamp);
 
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			frame = mReader->getNextFrame();
@@ -812,7 +877,7 @@ void CaptureNode::imuPublisher() {
 
 	uint64_t seen = 0;
 	int64_t timestamp;
-	while (waitForTick(seen, timestamp)) {
+	while (waitForTick("imu", seen, timestamp)) {
 		if (!imuData.has_value()) {
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			imuData = mReader->getNextImuBatch();
@@ -824,7 +889,7 @@ void CaptureNode::imuPublisher() {
 					for (const auto &imu : *imuData) {
 						if (previous && imu.timestamp <= *previous) {
 							RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-								"Repeated or decreasing raw IMU timestamps from dv-processing");
+								"Repeated or decreasing IMU timestamps from dv-processing");
 						}
 						previous = imu.timestamp;
 						if (!estimate) {
@@ -849,7 +914,7 @@ void CaptureNode::imuPublisher() {
 				}
 			}
 
-			mCurrentSeek = imuData->back().timestamp;
+			advanceSeek(imuData->back().timestamp);
 
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			imuData = mReader->getNextImuBatch();
@@ -877,7 +942,7 @@ void CaptureNode::triggerPublisher() {
 
 	uint64_t seen = 0;
 	int64_t timestamp;
-	while (waitForTick(seen, timestamp)) {
+	while (waitForTick("triggers", seen, timestamp)) {
 		if (!triggerData.has_value()) {
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			triggerData = mReader->getNextTriggerBatch();
@@ -890,7 +955,7 @@ void CaptureNode::triggerPublisher() {
 				}
 			}
 
-			mCurrentSeek = triggerData->back().timestamp;
+			advanceSeek(triggerData->back().timestamp);
 
 			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
 			triggerData = mReader->getNextTriggerBatch();
@@ -906,48 +971,96 @@ void CaptureNode::triggerPublisher() {
 void CaptureNode::eventsPublisher() {
 	RCLCPP_INFO(this->get_logger(), "Spinning eventsPublisher");
 
-	std::optional<dv::EventStore> events = std::nullopt;
+	auto *live            = dynamic_cast<dv::io::camera::CameraInputBase *>(mReader.get());
+	const auto resolution = mReader->getEventResolution().value();
+	const auto publish    = [this](dv_ros2_msgs::PackedEventsMessage &&msg) {
+        msg.header.frame_id = mParams.cameraFrameName;
+        mPackedPublisher->publish(std::make_unique<dv_ros2_msgs::PackedEventsMessage>(std::move(msg)));
+	};
 
-	cv::Size resolution = mReader->getEventResolution().value();
+	// The live camera queues contiguous packets. Wrap them in an EventStore
+	// only when the noise filter requires it. Playback already returns stores.
+	auto process = [&](auto &batch) {
+		constexpr bool rawPacket = std::is_same_v<std::decay_t<decltype(batch)>, dv::EventPacket>;
+		const bool subscribed    = mPackedPublisher->get_subscription_count() > 0;
+		std::optional<dv::EventStore> filtered;
+		std::shared_ptr<const PixelRemap> remap;
+		{
+			std::lock_guard lock(mFilterMutex);
+			if (mNoiseFilter) {
+				// Always maintain the history, including between recordings.
+				if constexpr (rawPacket) {
+					mNoiseFilter->accept(dv::EventStore(std::make_shared<dv::EventPacket>(std::move(batch))));
+				}
+				else {
+					mNoiseFilter->accept(batch);
+				}
+				filtered = mNoiseFilter->generateEvents();
+			}
+			remap = mUndistortMap;
+		}
+		if (!subscribed) {
+			return;
+		}
+		const auto pack = [&](const auto &events) {
+			if (remap) {
+				dv_ros2_msgs::packEvents(events, resolution, publish, *remap);
+			}
+			else {
+				dv_ros2_msgs::packEvents(events, resolution, publish);
+			}
+		};
+		try {
+			if (filtered) {
+				pack(*filtered);
+			}
+			else if constexpr (rawPacket) {
+				pack(batch.elements);
+			}
+			else {
+				pack(batch);
+			}
+		}
+		catch (const std::invalid_argument &error) {
+			RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "Invalid event data: %s", error.what());
+		}
+	};
 
 	uint64_t seen = 0;
 	int64_t timestamp;
-	while (waitForTick(seen, timestamp)) {
-		if (!events.has_value()) {
-			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-			events = mReader->getNextEventBatch();
-		}
-		while (events.has_value() && !events->isEmpty() && timestamp >= events->getHighestTime()) {
-			const bool subscribed = mPackedPublisher->get_subscription_count() > 0;
-			std::optional<dv::EventStore> filtered;
-			{
-				std::lock_guard lock(mFilterMutex);
-				if (mNoiseFilter) {
-					// Keep filter history up to date even between recordings.
-					mNoiseFilter->accept(*events);
-					filtered = mNoiseFilter->generateEvents();
+	std::optional<dv::EventStore> pending;
+	while (waitForTick("events", seen, timestamp)) {
+		if (live) {
+			// CameraInputBase synchronizes its own queues. Live ticks have no cutoff.
+			while (auto packet = live->getNextEventPacket()) {
+				if (!packet->elements.empty()) {
+					const auto last = packet->elements.back().timestamp();
+					process(*packet);
+					advanceSeek(last);
 				}
-				if (subscribed && mParams.undistortEvents) {
-					filtered = undistortEvents(filtered ? *filtered : *events);
+				if (!mSpinThread) {
+					return;
 				}
 			}
-			const auto &store = filtered ? *filtered : *events;
-			if (subscribed && !store.isEmpty()) {
-				dv_ros2_msgs::packEvents(store, resolution, [this](dv_ros2_msgs::PackedEventsMessage &&msg) {
-					msg.header.frame_id = mParams.cameraFrameName;
-					mPackedPublisher->publish(std::make_unique<dv_ros2_msgs::PackedEventsMessage>(std::move(msg)));
-				});
-			}
-
-			mCurrentSeek = events->getHighestTime();
-
-			std::lock_guard<std::recursive_mutex> lockGuard(mReaderMutex);
-			events = mReader->getNextEventBatch();
+			continue;
 		}
-
-		// If value present but empty, we don't want to keep it for later spins.
-		if (events.has_value() && events->isEmpty()) {
-			events = std::nullopt;
+		for (;;) {
+			if (!pending) {
+				std::lock_guard lock(mReaderMutex);
+				pending = mReader->getNextEventBatch();
+			}
+			if (!pending) {
+				break;
+			}
+			if (!pending->isEmpty()) {
+				const auto last = pending->getHighestTime();
+				if (last > timestamp) {
+					break;
+				}
+				process(*pending);
+				advanceSeek(last);
+			}
+			pending.reset();
 		}
 	}
 }
@@ -970,9 +1083,10 @@ void CaptureNode::runDiscovery(const std::string &syncServiceName) {
 	auto *syncCamera = dynamic_cast<dv::io::camera::SyncCameraInputBase *>(mReader.get());
 
 	mDiscoveryPublisher = this->create_publisher<DiscoveryMessage>("/dvs/discovery", 10);
-	mDiscoveryThread    = std::make_unique<std::thread>([this, &liveCapture, &syncCamera, &syncServiceName] {
-		DiscoveryMessage message;
-		message.is_master           = (syncCamera) ? (syncCamera->isMaster()) : (true);
+	mDiscoveryThread    = std::make_unique<std::thread>([this, liveCapture, syncCamera, syncServiceName] {
+        DiscoveryMessage message;
+        message.header.frame_id     = mParams.cameraFrameName;
+        message.is_master           = (syncCamera) ? (syncCamera->isMaster()) : (true);
 		message.name               = liveCapture->getCameraName();
 		message.startup_time       = rclcpp::Time(startupTime);
 		message.publishing_events   = mParams.events;
@@ -988,7 +1102,7 @@ void CaptureNode::runDiscovery(const std::string &syncServiceName) {
 			}
 			std::this_thread::sleep_for(200ms);
 		}
-	});
+    });
 }
 
 std::map<std::string, std::string> CaptureNode::discoverSyncDevices() {
@@ -1002,41 +1116,37 @@ std::map<std::string, std::string> CaptureNode::discoverSyncDevices() {
 	// List info about each sync device
 	struct DiscoveryContext {
 		std::map<std::string, std::string> serviceNames;
-		std::atomic<bool> complete;
+		std::mutex mutex;
+		std::condition_variable changed;
 		std::vector<std::string> deviceList;
 
-		void handleMessage(const DiscoveryMessage::SharedPtr message) {
-			const std::string cameraName(message->name.c_str());
-			if (serviceNames.contains(cameraName)) {
-				return;
-			}
-
-			if (std::find(deviceList.begin(), deviceList.end(), cameraName) != deviceList.end()) {
-				serviceNames.insert(std::make_pair(cameraName, message->sync_service_topic.c_str()));
-				if (serviceNames.size() == deviceList.size()) {
-					complete = true;
-				}
+		void handleMessage(const DiscoveryMessage::SharedPtr &message) {
+			std::lock_guard lock(mutex);
+			if (std::find(deviceList.begin(), deviceList.end(), message->name) != deviceList.end()) {
+				serviceNames.emplace(message->name, message->sync_service_topic);
+				changed.notify_one();
 			}
 		}
 	};
 
-	DiscoveryContext context;
-	context.deviceList = mParams.syncDeviceList;
-	context.complete   = false;
+	// An executor callback already in flight can outlive the subscription.
+	auto context        = std::make_shared<DiscoveryContext>();
+	context->deviceList = mParams.syncDeviceList;
+	auto subscriber     = this->create_subscription<DiscoveryMessage>(
+        "/dvs/discovery", 10, [context](const DiscoveryMessage::SharedPtr msg) {
+            context->handleMessage(msg);
+        });
 
-	auto subscriber = this->create_subscription<DiscoveryMessage>(
-		"/dvs/discovery", 10,
-		[&context](const DiscoveryMessage::SharedPtr msg) {
-			context.handleMessage(msg);
-		});
-
-	while (mSpinThread.load(std::memory_order_relaxed) && !context.complete.load(std::memory_order_relaxed)) {
-		std::this_thread::sleep_for(1ms);
+	std::unique_lock lock(context->mutex);
+	while (context->serviceNames.size() != context->deviceList.size()) {
+		if (!mSpinThread || !rclcpp::ok()) {
+			return {};
+		}
+		context->changed.wait_for(lock, 100ms);
 	}
 
 	RCLCPP_INFO(this->get_logger(), "All sync devices are online.");
-
-	return context.serviceNames;
+	return context->serviceNames;
 }
 
 void CaptureNode::sendSyncCalls(const std::map<std::string, std::string> &serviceNames) {
@@ -1057,7 +1167,17 @@ void CaptureNode::sendSyncCalls(const std::map<std::string, std::string> &servic
 		}
 
 		auto client = this->create_client<dv_ros2_capture::srv::SynchronizeCamera>(serviceName);
-		client->wait_for_service();
+		const auto deadline = std::chrono::steady_clock::now() + 5s;
+		while (mSpinThread && rclcpp::ok() && std::chrono::steady_clock::now() < deadline
+			   && !client->wait_for_service(100ms)) {
+		}
+		if (!mSpinThread || !rclcpp::ok()) {
+			return;
+		}
+		if (!client->service_is_ready()) {
+			RCLCPP_ERROR(get_logger(), "Synchronization service %s unavailable", serviceName.c_str());
+			continue;
+		}
 		auto request = std::make_shared<dv_ros2_capture::srv::SynchronizeCamera::Request>();
 		request->timestamp_offset  = liveCapture->getTimestampOffset().count();
 		request->master_camera_name = liveCapture->getCameraName();
@@ -1092,6 +1212,9 @@ void CaptureNode::synchronizationThread() {
 	if (liveCapture->isMaster()) {
 		// Wait for all cameras to show up
 		const auto syncServiceList = discoverSyncDevices();
+		if (!mSpinThread || !rclcpp::ok()) {
+			return;
+		}
 		runDiscovery(serviceName);
 		sendSyncCalls(syncServiceList);
 		mSynchronized = true;
@@ -1101,7 +1224,9 @@ void CaptureNode::synchronizationThread() {
 			fmt::format("{}/sync", liveCapture->getCameraName()),
 			std::bind(&CaptureNode::synchronizeCamera, this, std::placeholders::_1, std::placeholders::_2));
 
-		serviceName = fmt::format("{}/sync", liveCapture->getCameraName());
+		// Discovery is shared across namespaces. A relative service name would
+		// be resolved in the master's namespace instead of this camera's.
+		serviceName = mSyncServerService->get_service_name();
 		runDiscovery(serviceName);
 
 		// Wait for synchronization only if explicitly requested
@@ -1109,20 +1234,14 @@ void CaptureNode::synchronizationThread() {
 			mSynchronized = true;
 		}
 
-		size_t iterations = 0;
-		while (mSpinThread.load(std::memory_order_relaxed)) {
-			std::this_thread::sleep_for(1ms);
-
-			// Do not print warnings if it's synchronized
-			if (mSynchronized.load(std::memory_order_relaxed)) {
-				continue;
+		while (mSpinThread && !mSynchronized) {
+			std::unique_lock lock(mTickMutex);
+			if (!mTick.wait_for(lock, 2s, [this] {
+					return !mSpinThread || mSynchronized;
+				})) {
+				RCLCPP_WARN(get_logger(), "[%s] Waiting for synchronization service call...",
+					liveCapture->getCameraName().c_str());
 			}
-
-			if (iterations > 2000) {
-				RCLCPP_WARN(this->get_logger(), "[%s] Waiting for synchronization service call...", liveCapture->getCameraName().c_str());
-				iterations = 0;
-			}
-			iterations++;
 		}
 	}
 }
@@ -1221,17 +1340,13 @@ void CaptureNode::configureCameraHardware() {
 		dvxplorerm->setImuAccelFilter(parseAccelFilter(mParams.imuAccelFilter));
 		dvxplorerm->setImuGyroFilter(parseGyroFilter(mParams.imuGyroFilter));
 
-		// IMU samples inherit the event parser's latest timestamp. Flush sensor
-		// data frequently even when event activity is low.
+		// Keep the event endpoint's device clock references timely.
 		const auto timeout = std::chrono::microseconds{mParams.mipiTimeoutUs};
-		dvxplorerm->setMIPITimeoutValue(timeout);
-		dvxplorerm->setMIPITimeoutEnable(true);
 		const auto actual = dvxplorerm->getMIPITimeoutValue();
 		if (!dvxplorerm->getMIPITimeoutEnable() || actual != timeout) {
 			throw std::runtime_error(fmt::format(
 				"DVXplorerM failed to enable mipiTimeoutUs={} (read back {} us)", timeout.count(), actual.count()));
 		}
-		dvxplorerm->setTimeInterval(std::chrono::microseconds{mParams.timeIncrement});
 		RCLCPP_INFO(get_logger(), "DVXplorerM MIPI timeout verified at %ld us", actual.count());
 	}
 
@@ -1245,28 +1360,43 @@ rcl_interfaces::msg::SetParametersResult CaptureNode::onParameterChange(
 	rcl_interfaces::msg::SetParametersResult result;
 	result.successful = true;
 
+	// Resolve related overrides together. get_parameter() still reports the
+	// old values during an atomic parameter update.
+	bool filtering = mParams.noiseFiltering;
+	auto baTime    = mParams.noiseBATime;
+	for (const auto &param : parameters) {
+		if (param.get_name() == "noiseFiltering") {
+			filtering = param.as_bool();
+		}
+		else if (param.get_name() == "noiseBackgroundActivityTime") {
+			baTime = param.as_int();
+		}
+	}
+	if (baTime < 0 || (filtering && !mReader->getEventResolution())) {
+		result.successful = false;
+		result.reason     = "Noise filtering requires an event stream and a nonnegative activity time";
+		return result;
+	}
+
 	for (const auto &param : parameters) {
 		const auto &name = param.get_name();
-
-		if (name == "noiseFiltering" || name == "noiseBackgroundActivityTime") {
-			bool filtering   = this->get_parameter("noiseFiltering").as_bool();
-			int64_t baTime = this->get_parameter("noiseBackgroundActivityTime").as_int();
-			if (name == "noiseFiltering") {
-				filtering = param.as_bool();
-			}
-			if (name == "noiseBackgroundActivityTime") {
-				baTime = param.as_int();
-			}
-			mParams.noiseFiltering = filtering;
-			mParams.noiseBATime    = baTime;
-			updateNoiseFilter(filtering, baTime);
-			continue;
-		}
-
 		if (name == "undistortEvents") {
 			std::lock_guard lock(mFilterMutex);
+			const auto previousMap     = mUndistortMap;
+			const auto previousInfo    = mCameraInfoMsg;
+			const bool previousSetting = mParams.undistortEvents;
 			mParams.undistortEvents = param.as_bool();
-			updateEventUndistortionParams();
+			try {
+				updateEventUndistortionParams();
+			}
+			catch (const std::exception &error) {
+				mUndistortMap           = previousMap;
+				mCameraInfoMsg          = previousInfo;
+				mParams.undistortEvents = previousSetting;
+				result.successful       = false;
+				result.reason           = error.what();
+				return result;
+			}
 			continue;
 		}
 
@@ -1346,6 +1476,11 @@ rcl_interfaces::msg::SetParametersResult CaptureNode::onParameterChange(
 		}
 	}
 
+	if (filtering != mParams.noiseFiltering || baTime != mParams.noiseBATime) {
+		updateNoiseFilter(filtering, baTime);
+		mParams.noiseFiltering = filtering;
+		mParams.noiseBATime    = baTime;
+	}
 	return result;
 }
 

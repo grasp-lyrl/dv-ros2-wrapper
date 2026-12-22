@@ -3,6 +3,7 @@ project(dv_ros2_capture VERSION 1.3.0)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -33,7 +34,7 @@ set(COMPONENT_SOURCE src/parameters_loader.cpp src/capture_node.cpp)
 add_library(capture_node_component SHARED ${COMPONENT_SOURCE})
 
 ament_target_dependencies(capture_node_component
-  rclcpp rclcpp_components std_msgs sensor_msgs geometry_msgs
+  rclcpp rclcpp_components diagnostic_msgs std_msgs sensor_msgs geometry_msgs
   tf2_ros tf2_msgs builtin_interfaces
   dv_ros2_msgs dv_ros2_messaging
 )
@@ -84,8 +85,10 @@ install(DIRECTORY include/
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_dual_camera_launch tests/test_dual_camera_launch.py)
   ament_add_gtest(test_capture_parameters tests/parameters_loader_tests.cpp)
-  ament_target_dependencies(test_capture_parameters rclcpp)
+  ament_target_dependencies(test_capture_parameters rclcpp diagnostic_msgs)
   target_link_libraries(test_capture_parameters capture_node_component)
 endif()
 

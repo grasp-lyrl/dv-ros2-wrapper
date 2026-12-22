@@ -1,0 +1,4 @@
+# Higher compression for busy scenes when Zstd Fastest leaves chunks uncompressed.
+compression: "Zstd"
+compressionLevel: "Default"
+chunkSize: 1048576

@@ -10,6 +10,8 @@ namespace dv_ros2_node {
  */
 struct Params {
 	int64_t timeIncrement = 1000;
+	bool useQueueNotifications = false;
+	bool lowLatencyImu         = true;
 	bool frames           = true;
 	bool events           = true;
 	bool imu              = true;
